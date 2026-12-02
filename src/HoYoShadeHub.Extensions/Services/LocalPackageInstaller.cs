@@ -88,6 +88,7 @@ public sealed class LocalPackageInstaller
     private readonly ShadeHost? _shadeHost;
     private readonly string _cacheRoot;
     private readonly string? _launcherVersion;
+    private readonly string? _gameStorePath;
 
     /// <param name="optiscalerRoot">OptiScaler 本地库根目录</param>
     /// <param name="addonsDirectory">HoYoShade 的 addons 目录（DLL 运行时来源）</param>
@@ -105,7 +106,7 @@ public sealed class LocalPackageInstaller
         string? shadeRoot = null,
         ShadeHost? shadeHost = null,
         string? cacheRoot = null,
-        string? launcherVersion = null)
+        string? launcherVersion = null, string? gameStorePath = null)
     {
         _optiscalerRoot = optiscalerRoot;
         _addonsDirectory = addonsDirectory;
@@ -115,6 +116,7 @@ public sealed class LocalPackageInstaller
         _shadeHost = shadeHost;
         _cacheRoot = cacheRoot ?? string.Empty;
         _launcherVersion = launcherVersion;
+        _gameStorePath = gameStorePath;
     }
 
     /// <summary>从 <c>&lt;HoYoShade&gt;\reshade-shaders\Addons</c> 反推 HoYoShade 根目录</summary>
@@ -707,6 +709,7 @@ public sealed class LocalPackageInstaller
             manifest?.ValidateLauncherVersion(_launcherVersion);
             cancellationToken.ThrowIfCancellationRequested();
             PackageTree.ValidateTree(root);
+            bool skippedAzur = manifest is not null && F6OverlayRecipient.ResolveAzur(manifest, _gameStorePath);
             manifest?.ValidatePaths(root);
             if (manifest is not null)
                 foreach (OverlayManifestGamePack gamePack in manifest.GamePacks)
@@ -757,6 +760,12 @@ public sealed class LocalPackageInstaller
             }
 
             var details = new List<string>();
+            if (skippedAzur) details.Add("未定位蓝色星原，未套用其配置（定位后可重新导入同一 ZIP）");
+            if (manifest?.BundledMfg is not null)
+            {
+                await F6OverlayRecipient.PrepareMfgAsync(manifest, root, _optiscalerRoot, cancellationToken);
+                details.Add("随包 MFGUnlocker v1.7.2（离线，SHA256 已验证）");
+            }
             var stuck = new List<string>();
             bool gamePackReplaced = false;
             string target = _shadeRoot.Length > 0 ? _shadeRoot : _optiscalerRoot;
@@ -803,7 +812,9 @@ public sealed class LocalPackageInstaller
                         continue;
                     }
 
-                    OverlayCopyResult copied = OverlayTree(source, destination, stuck, cancellationToken, ReportCopy);
+                    string? initializeOnly = to == OverlayManifest.TargetOptiScaler && manifest.RequiresBundledMi
+                        ? F6OverlayRecipient.BuildMainIni : null;
+                    OverlayCopyResult copied = OverlayTree(source, destination, stuck, cancellationToken, ReportCopy, initializeOnly);
                     total += copied.Copied;
                     details.Add($"{from} → {TargetNameOf(to)}：{copied.Copied} 个文件"
                                 + (copied.Failed > 0 ? $"（{copied.Failed} 个没换成）" : string.Empty));
@@ -1236,7 +1247,7 @@ public sealed class LocalPackageInstaller
     /// </para>
     /// </summary>
     private static OverlayCopyResult OverlayTree(string source, string destination, List<string> failed,
-        CancellationToken cancellationToken, Action<string> report)
+        CancellationToken cancellationToken, Action<string> report, string? initializeOnly = null)
     {
         Directory.CreateDirectory(destination);
 
@@ -1257,6 +1268,12 @@ public sealed class LocalPackageInstaller
             }
 
             string target = Path.Combine(destination, relative);
+            bool initialize = string.Equals(relative, initializeOnly, StringComparison.OrdinalIgnoreCase);
+            if (initialize && File.Exists(target))
+            {
+                report(relative);
+                continue;
+            }
 
             string staged = target + ".hysx-new-" + Guid.NewGuid().ToString("N");
             try
@@ -1264,9 +1281,10 @@ public sealed class LocalPackageInstaller
                 string directory = Path.GetDirectoryName(target)!;
                 if (createdDirectories.Add(directory)) Directory.CreateDirectory(directory);
                 File.Copy(file, staged, overwrite: true);
-                File.Move(staged, target, overwrite: true);
+                File.Move(staged, target, overwrite: !initialize);
                 copied++;
             }
+            catch (IOException) when (initialize && File.Exists(target)) { }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 failures++;

@@ -144,6 +144,8 @@ public sealed class OverlayManifest
 
     [JsonPropertyName("requiresF6ModAsi")] public bool RequiresF6ModAsi { get; set; }
 
+    [JsonPropertyName("bundledMfg")] public string? BundledMfg { get; set; }
+
     [JsonPropertyName("minLauncherVersion")] public string? MinLauncherVersion { get; set; }
 
     [JsonPropertyName("targets")] public List<OverlayManifestTarget> Targets { get; set; } = [];

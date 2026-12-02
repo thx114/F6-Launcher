@@ -3438,7 +3438,8 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             manager?.Host.RootPath,
             manager?.Host,
             AppConfig.CacheRoot,
-            AppConfig.AppVersion);
+            AppConfig.AppVersion,
+            GameCatalog.StorePath);
     }
 
     /// <summary>

@@ -129,6 +129,13 @@ if (args.Length == 1 && args[0] == "package-install-tests")
     return 0;
 }
 
+if (args.Length == 1 && args[0] == "f6-overlay-recipient-tests")
+{
+    await HoYoShadeHub.Extensions.Tests.F6OverlayRecipientTests.RunAsync();
+    Console.WriteLine("PASS F6 overlay recipient, repeat-import owner protection, portable mods fallback, and Azur store policy");
+    return 0;
+}
+
 if (args.Length == 1 && args[0] == "pack-permission-tests")
     return await HoYoShadeHub.Extensions.Tests.PackPermissionTests.RunAsync();
 

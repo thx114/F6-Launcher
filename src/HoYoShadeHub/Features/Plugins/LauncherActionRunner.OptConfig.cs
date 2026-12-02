@@ -53,6 +53,12 @@ public static partial class LauncherActionRunner
             return "✗ 覆盖包配置或已安装的 ASI 不存在：" + (!File.Exists(source) ? file : asiFile);
 
         var ini = IniDocument.Load(source);
+        if (step.GetBool("portable_mods") == true)
+        {
+            if (context.GameId is not { } game || build.Id != "F6/v5.3") return "✗ 便携 Mods 配置缺少对应游戏或构建";
+            F6PortableMods.Bind(ini, game.GameBiz.Value, context.Entry?.ExePath, build.Directory, AppConfig.OptiScalerRootPath,
+                AppConfig.GetValue(string.Empty, "hysx_rocket_config_path"));
+        }
         ini.SetValue("Plugins", "Path", Path.GetDirectoryName(plugin)!);
         ini.SetValue("Plugins", "LoadAsiPlugins", "true");
         string name = step.GetString("name") ?? Path.GetFileNameWithoutExtension(file);
