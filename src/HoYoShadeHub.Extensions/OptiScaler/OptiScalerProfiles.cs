@@ -74,7 +74,19 @@ public static partial class OptiScalerProfiles
             Directory.CreateDirectory(Path.GetDirectoryName(profile)!);
             if (!File.Exists(profile))
             {
-                AtomicWrite(profile, File.ReadAllBytes(mainIni));
+                byte[] seed = File.ReadAllBytes(mainIni);
+                if (!string.Equals(RuntimeOwner(buildDirectory), gameKey, StringComparison.Ordinal))
+                {
+                    // The shared main INI can belong to another game. Never inherit its F6 Mods route.
+                    var ini = HoYoShadeHub.Extensions.ReShade.IniDocument.LoadFromText(DecodeIni(seed));
+                    if (ini.ContainsKey("F6MI", "ModsRoot") || ini.ContainsKey("F6MI", "Source"))
+                    {
+                        ini.SetValue("F6MI", "ModsRoot", string.Empty);
+                        ini.SetValue("F6MI", "Source", string.Empty);
+                        seed = System.Text.Encoding.UTF8.GetBytes(string.Join("\r\n", ini.Lines));
+                    }
+                }
+                AtomicWrite(profile, seed);
             }
             return CommitActivation(buildDirectory, gameKey, File.ReadAllBytes(profile));
         }
