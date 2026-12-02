@@ -1,15 +1,15 @@
 {
-  "version": "1.4.9.2",
+  "version": "1.5.0",
   "releases": {
     "x64-portable": {
-      "version": "1.4.9.2",
+      "version": "1.5.0",
       "architecture": "X64",
       "install_type": "Portable",
-      "build_time": "2026-11-24T09:35:28.256607+00:00",
+      "build_time": "2026-12-02T12:44:46.122590+00:00",
       "disable_auto_update": false,
-      "package_url": "https://github.com/thx114/F6-Launcher/releases/download/v1.4.9.2/F6Launcher_Portable_1.4.9.2_x64.zip",
-      "package_size": 197332309,
-      "package_hash": "5e71097efdc2a06b509e3f32358cf139913d9a0f8b17798820e8e72fe09c0e2c",
+      "package_url": "https://github.com/thx114/F6-Launcher/releases/download/v1.5.0/F6Launcher_Portable_1.5.0_x64.zip",
+      "package_size": 197402177,
+      "package_hash": "6c8b5b804839fdf7cfb1da76d17ce678b3cd2a61076932b2d806acbef59542e1",
       "manifest_url": "",
       "diffs": {}
     }
