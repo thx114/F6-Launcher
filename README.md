@@ -23,7 +23,7 @@ HoYoShade Hub 的非官方 DLSS5 分支，用于管理米哈游/自定义游戏�
 
 ## 下载与更新
 
-当前版本为 **1.5.0**，支持 F6 v5.3 覆盖包和按游戏配置的 Mods 扫描。详情见 [1.5.0 更新说明](release-notes/1.5.0.md)。
+当前版本为 **1.5.0**，支持 F6 v5.3 系列覆盖包和按游戏配置的 Mods 扫描。F6 v5.3.1 覆盖包继续使用 `F6/v5.3` 构建槽位，无需为此升级启动器。详见 [1.5.0 更新说明](release-notes/1.5.0.md)和 [F6 v5.3.1 发行记录](https://github.com/thx114/DLSS5-F6-NEXT/releases/tag/v5.3.1)。
 
 从 [Releases](https://github.com/thx114/F6-Launcher/releases) 下载
 `F6Launcher_Portable_<版本>_x64.zip`，解压到便携版目录并覆盖旧文件。
