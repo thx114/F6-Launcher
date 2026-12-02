@@ -80,8 +80,10 @@ internal static class OptiDownloadTests
             Check(corruptRejected && File.ReadAllText(sevenZipBuild.DllPath!) == "fixture-optiscaler-no-executable-code",
                 "failed 7z extraction preserves the installed version");
 
+            int headerAttempts = 0;
             using var stalled = new HttpClient(new Handler(async (_, token) =>
             {
+                Interlocked.Increment(ref headerAttempts);
                 await Task.Delay(Timeout.InfiniteTimeSpan, token);
                 throw new InvalidOperationException("unreachable");
             }));
@@ -95,14 +97,16 @@ internal static class OptiDownloadTests
             string target = Path.Combine(root, "download.zip");
             File.WriteAllText(target, "keep-original");
             bool headerTimedOut = false;
+            int beforeHeaderTimeout = headerAttempts;
             try { await new DownloadService(stalled, TimeSpan.FromMilliseconds(60)).DownloadToFileAsync("https://fixture.invalid/file", target); }
-            catch (TimeoutException) { headerTimedOut = true; }
-            Check(headerTimedOut && File.ReadAllText(target) == "keep-original", "Header timeout preserves previous file");
+            catch (IOException ex) when (ex.InnerException is OperationCanceledException) { headerTimedOut = true; }
+            Check(headerTimedOut && headerAttempts - beforeHeaderTimeout == 3
+                && File.ReadAllText(target) == "keep-original", "Header timeout retries twice and preserves previous file");
             using var stalledBody = new HttpClient(new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
                 { Content = new StreamContent(new NeverReadStream()) })));
             bool readTimedOut = false;
             try { await new DownloadService(stalledBody, readTimeout: TimeSpan.FromMilliseconds(60)).DownloadToFileAsync("https://fixture.invalid/file", target); }
-            catch (TimeoutException) { readTimedOut = true; }
+            catch (IOException ex) when (ex.InnerException is OperationCanceledException) { readTimedOut = true; }
             Check(readTimedOut && File.ReadAllText(target) == "keep-original", "Idle body timeout preserves previous file");
             using (var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(40)))
             {
