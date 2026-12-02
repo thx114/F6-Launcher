@@ -33,6 +33,13 @@ public static class HysxFileLink
     public static bool IsNeuralRuntime(string path) =>
         Path.GetFileName(path).Equals("nvngx_dlssnr.dll", StringComparison.OrdinalIgnoreCase);
 
+    public static bool IsRuntimeBinary(string path)
+    {
+        if (path.EndsWith(".disabled", StringComparison.OrdinalIgnoreCase))
+            path = Path.GetFileNameWithoutExtension(path);
+        return Path.GetExtension(path).ToLowerInvariant() is ".dll" or ".exe" or ".asi" or ".addon32" or ".addon32x" or ".addon64" or ".addon64x";
+    }
+
     public static bool AreHardLinked(string a, string b)
     {
         try
@@ -45,8 +52,17 @@ public static class HysxFileLink
         catch { return false; }
     }
 
+    internal static (uint Volume, ulong Index) ReadIdentity(SafeFileHandle handle)
+    {
+        if (!GetFileInformationByHandle(handle, out var info))
+            throw new IOException("无法读取硬链接文件 ID。", new Win32Exception(Marshal.GetLastWin32Error()));
+        return (info.Volume, ((ulong)info.IndexHigh << 32) | info.IndexLow);
+    }
+
     /// <summary>NR 必须硬链接；失败时保留原目标，禁止静默复制。</summary>
-    public static void LinkNeuralRuntime(string source, string target)
+    public static void LinkNeuralRuntime(string source, string target) => LinkRequired(source, target);
+
+    public static void LinkRequired(string source, string target)
     {
         if (AreHardLinked(source, target)) return;
         string full = Path.GetFullPath(target);
@@ -55,10 +71,34 @@ public static class HysxFileLink
         try
         {
             if (!CreateHardLinkW(staged, Path.GetFullPath(source), IntPtr.Zero))
-                throw new IOException("NR 硬链接失败（源和目标必须位于同一卷）：" + full,
+                throw new IOException("硬链接失败（源和目标必须位于支持硬链接的同一卷）：" + full,
                     new Win32Exception(Marshal.GetLastWin32Error()));
+            if (!AreHardLinked(source, staged)) throw new IOException("暂存硬链接校验失败：" + full);
             File.Move(staged, full, overwrite: true);
-            if (!AreHardLinked(source, full)) throw new IOException("NR 硬链接校验失败：" + full);
+            if (!AreHardLinked(source, full)) throw new IOException("硬链接校验失败：" + full);
+        }
+        finally { if (File.Exists(staged)) File.Delete(staged); }
+    }
+
+    /// <summary>对外部跨卷来源允许落盘一次；同卷受管二进制必须共享文件 ID。</summary>
+    public static bool DeployRuntimeBinary(string source, string target)
+    {
+        if (SameVolume(source, target) || IsNeuralRuntime(source))
+        {
+            LinkRequired(source, target);
+            return true;
+        }
+        return LinkOrCopy(source, target);
+    }
+
+    /// <summary>Import external bytes without modifying the old target's hard-link peers.</summary>
+    public static void CopyAtomically(string source, string target)
+    {
+        string staged = target + ".hysx-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            File.Copy(source, staged, overwrite: false);
+            File.Move(staged, target, overwrite: true);
         }
         finally { if (File.Exists(staged)) File.Delete(staged); }
     }

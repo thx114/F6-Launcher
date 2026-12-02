@@ -8,7 +8,10 @@ public enum ModDisableStyle { Suffix, Prefix }
 public sealed record ModDirectoryEntry(string Name, string Path, bool IsDirectory, bool Enabled, string DisplayName, string? Category = null);
 public sealed record ModConfigStamp(string Path, string Sha256);
 public sealed record ModDirectoryContext(string OwnerKey, ModBackend Backend, string InstanceDirectory,
-    string ModsDirectory, ModDisableStyle DisableStyle, IReadOnlyList<ModConfigStamp> ConfigStamps);
+    string ModsDirectory, ModDisableStyle DisableStyle, IReadOnlyList<ModConfigStamp> ConfigStamps)
+{
+    public bool BundledMi { get; init; }
+}
 public sealed record ModDirectoryLease(long Revision, ModDirectoryContext Context);
 
 /// <summary>Page-local ownership fence. A picker/dialog or background enumeration cannot outlive a game/backend switch.</summary>
@@ -53,6 +56,45 @@ public sealed class ModDirectorySession
 /// <summary>Read configured Rocket backend target/Include rules; never infer YS/SR/ZZZ paths or rename launch identifiers.</summary>
 public static class ModDirectoryPolicy
 {
+    public static string? BundledModsFolder(string? importer, bool rocket, string? custom, string? rocketConfig,
+        string? instance, string? xxmiRoot, string? xxmiLauncher)
+    {
+        string? game = importer switch { "GIMI" => "YS", "SRMI" => "SR", "ZZMI" => "ZZZ", _ => null };
+        if (game is null) return null;
+        if (!string.IsNullOrWhiteSpace(custom)) return Absolute(custom);
+        if (rocket) return string.IsNullOrWhiteSpace(rocketConfig) ? null :
+            Path.Combine(Path.GetDirectoryName(Absolute(rocketConfig))!, "Mods", game);
+        if (!string.IsNullOrWhiteSpace(instance))
+        {
+            string directory = Absolute(instance);
+            string name = Path.GetFileName(Path.TrimEndingDirectorySeparator(directory));
+            return name.Equals(importer, StringComparison.OrdinalIgnoreCase) || name.StartsWith(importer + "-", StringComparison.OrdinalIgnoreCase)
+                ? Path.Combine(directory, "Mods") : null;
+        }
+        string? root = !string.IsNullOrWhiteSpace(xxmiRoot) ? Absolute(xxmiRoot) :
+            !string.IsNullOrWhiteSpace(xxmiLauncher) ? Path.GetDirectoryName(Absolute(xxmiLauncher)) : null;
+        if (root is null || !Directory.Exists(root)) return null;
+        NoReparse(root);
+        string standard = Path.Combine(root, importer!, "Mods");
+        if (Directory.Exists(standard)) return standard;
+        return Directory.EnumerateDirectories(root, importer + "-*").OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+            .Select(p => Path.Combine(p, "Mods")).FirstOrDefault(Directory.Exists);
+    }
+
+    public static ModDirectoryContext ResolveScanFolder(string ownerKey, ModBackend backend, string directory, bool bundledMi = false)
+    {
+        string root = Absolute(directory);
+        NoReparse(root);
+        if (!Directory.Exists(root))
+            throw new DirectoryNotFoundException("Mods 扫描目录不存在。");
+        if (Path.GetFileName(root).Equals("Core", StringComparison.OrdinalIgnoreCase) ||
+            File.Exists(Path.Combine(root, "d3dx.ini")) || File.Exists(Path.Combine(root, "d3d11.dll")) ||
+            Directory.Exists(Path.Combine(root, "Core")))
+            throw new InvalidDataException("请选择 Mods 文件夹。");
+        return new(ownerKey, backend, root, root, backend == ModBackend.Rocket ? ModDisableStyle.Prefix : ModDisableStyle.Suffix, [])
+        { BundledMi = bundledMi };
+    }
+
     public static ModDirectoryContext ResolveXxmi(string ownerKey, string instance)
     {
         string root = Absolute(instance);
@@ -138,9 +180,10 @@ public static class ModDirectoryPolicy
             if (!File.Exists(stamp.Path) || Hash(stamp.Path) != stamp.Sha256)
                 throw new InvalidOperationException("Mod 后端配置已改变，请刷新后重试；未修改 Rocket INI。");
         }
-        if (context.Backend == ModBackend.Rocket && !Directory.Exists(context.ModsDirectory))
+        if ((context.Backend == ModBackend.Rocket || SamePath(context.InstanceDirectory, context.ModsDirectory)) &&
+            !Directory.Exists(context.ModsDirectory))
             throw new DirectoryNotFoundException("Rocket Mod 目录已不存在；不会自动创建。");
-        if (context.Backend == ModBackend.Rocket)
+        if (context.Backend == ModBackend.Rocket && context.ConfigStamps.Count > 0)
         {
             string root = Path.Combine(Path.GetDirectoryName(context.ConfigStamps[0].Path)!, "Config");
             var actual = new List<string>();
@@ -156,20 +199,33 @@ public static class ModDirectoryPolicy
         }
     }
 
-    public static bool IsEnabled(ModDirectoryContext context, string name) => context.DisableStyle == ModDisableStyle.Prefix
-        ? !name.StartsWith("DISABLED", StringComparison.OrdinalIgnoreCase)
-        : !name.TrimEnd().EndsWith("DISABLED", StringComparison.OrdinalIgnoreCase);
+    public static bool IsEnabled(ModDirectoryContext context, string name)
+    {
+        if (context.BundledMi)
+            return !name.StartsWith("DISABLED", StringComparison.OrdinalIgnoreCase) &&
+                !name.EndsWith("DISABLED", StringComparison.OrdinalIgnoreCase) &&
+                !Path.GetFileNameWithoutExtension(name).EndsWith("DISABLED", StringComparison.OrdinalIgnoreCase);
+        return context.DisableStyle == ModDisableStyle.Prefix
+            ? !name.StartsWith("DISABLED", StringComparison.OrdinalIgnoreCase)
+            : !name.TrimEnd().EndsWith("DISABLED", StringComparison.OrdinalIgnoreCase);
+    }
 
     public static string DisplayName(ModDirectoryContext context, string name)
     {
         string result = name.TrimEnd();
-        if (context.DisableStyle == ModDisableStyle.Prefix)
+        if (context.DisableStyle == ModDisableStyle.Prefix || context.BundledMi)
         {
             while (result.StartsWith("DISABLED", StringComparison.OrdinalIgnoreCase)) result = result[8..].TrimStart();
         }
-        else
+        if (context.DisableStyle == ModDisableStyle.Suffix || context.BundledMi)
         {
             while (result.EndsWith("DISABLED", StringComparison.OrdinalIgnoreCase)) result = result[..^8].TrimEnd();
+            if (context.BundledMi && Path.GetExtension(result).Equals(".ini", StringComparison.OrdinalIgnoreCase))
+            {
+                string stem = Path.GetFileNameWithoutExtension(result);
+                while (stem.EndsWith("DISABLED", StringComparison.OrdinalIgnoreCase)) stem = stem[..^8].TrimEnd();
+                result = stem + Path.GetExtension(result);
+            }
         }
         return result;
     }
@@ -178,12 +234,16 @@ public static class ModDirectoryPolicy
         => Directory.Exists(path) && !Directory.EnumerateFiles(path, "*.ini")
             .Any(p => !Path.GetFileName(p).Equals("desktop.ini", StringComparison.OrdinalIgnoreCase));
 
+    public static bool IsCategoryDirectory(ModDirectoryContext context, string path) =>
+        (!context.BundledMi || context.Backend == ModBackend.Rocket) && IsCategoryDirectory(path);
+
     public static List<ModDirectoryEntry> ListGrouped(ModDirectorySession session, ModDirectoryLease lease)
     {
+        var context = session.Require(lease);
         var result = new List<ModDirectoryEntry>();
         foreach (var entry in List(session, lease))
         {
-            if (entry.IsDirectory && IsCategoryDirectory(entry.Path)) result.AddRange(List(session, lease, entry.Path));
+            if (entry.IsDirectory && IsCategoryDirectory(context, entry.Path)) result.AddRange(List(session, lease, entry.Path));
             else result.Add(entry);
         }
         return result;
@@ -200,9 +260,14 @@ public static class ModDirectoryPolicy
             string name = Path.GetFileName(path);
             if (name.StartsWith('.') || name.StartsWith('_')) continue;
             bool directory = Directory.Exists(path);
-            if (!directory && !DisplayName(context, name).EndsWith(".ini", StringComparison.OrdinalIgnoreCase)) continue;
+            string display = DisplayName(context, name);
+            if (context.BundledMi && (display.Equals("Core", StringComparison.OrdinalIgnoreCase) ||
+                display.Equals("d3dx.ini", StringComparison.OrdinalIgnoreCase) ||
+                display.Equals("d3dx_user.ini", StringComparison.OrdinalIgnoreCase) ||
+                display.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))) continue;
+            if (!directory && !display.EndsWith(".ini", StringComparison.OrdinalIgnoreCase)) continue;
             ValidateEntry(context, path);
-            result.Add(new(name, path, directory, IsEnabled(context, name) && (categoryDirectory is null || IsEnabled(context, Path.GetFileName(directoryRoot))), DisplayName(context, name),
+            result.Add(new(name, path, directory, IsEnabled(context, name) && (categoryDirectory is null || IsEnabled(context, Path.GetFileName(directoryRoot))), display,
                 categoryDirectory is null ? null : DisplayName(context, Path.GetFileName(directoryRoot))));
         }
         session.Require(lease);
@@ -359,7 +424,7 @@ public static class ModDirectoryPolicy
             throw new InvalidDataException("角色分类不属于当前游戏/后端。");
         Leaf(Path.GetFileName(path));
         NoReparseTree(path);
-        if (!IsCategoryDirectory(path)) throw new InvalidDataException("目标不是角色分类文件夹。");
+        if (!IsCategoryDirectory(context, path)) throw new InvalidDataException("目标不是角色分类文件夹。");
         return path;
     }
 

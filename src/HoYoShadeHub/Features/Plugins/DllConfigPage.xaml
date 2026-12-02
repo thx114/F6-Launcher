@@ -43,7 +43,9 @@
                        Text="运行时齐全"
                        Visibility="Collapsed" />
 
-            <StackPanel Grid.Column="2"
+            <ContentControl x:Name="Control_Actions" Grid.Column="2"
+                            HorizontalContentAlignment="Stretch" VerticalContentAlignment="Center" IsTabStop="False">
+            <StackPanel
                         Orientation="Horizontal"
                         Spacing="8"
                         VerticalAlignment="Center">
@@ -57,13 +59,15 @@
                 <Button Content="更多">
                     <Button.Flyout>
                         <MenuFlyout>
-                            <MenuFlyoutItem Click="Button_ConsolidateNr_Click" Text="整理 NR 硬链接" />
+                            <MenuFlyoutItem Click="Button_ConsolidateNr_Click" Text="整理运行库硬链接" />
+                            <MenuFlyoutItem Click="Button_ArchiveDiagnostics_Click" Text="归档旧转储和诊断" />
                             <MenuFlyoutItem Click="Button_PickFolder_Click" Text="指定目录" />
                             <MenuFlyoutItem Click="Button_OpenFolder_Click" Text="打开目录" />
                         </MenuFlyout>
                     </Button.Flyout>
                 </Button>
             </StackPanel>
+            </ContentControl>
         </Grid>
 
         <InfoBar x:Name="InfoBar_Status"
@@ -72,7 +76,9 @@
                  IsOpen="False"
                  Severity="Informational" />
 
-        <Grid Grid.Row="2" ColumnSpacing="12">
+        <ContentControl x:Name="Control_Content" Grid.Row="2"
+                        HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" IsTabStop="False">
+        <Grid ColumnSpacing="12">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="2*" MinWidth="340" />
                 <ColumnDefinition Width="3*" />
@@ -147,8 +153,8 @@
                                                 <Button Width="28" Height="28" MinWidth="0" MinHeight="0" Padding="4" Background="Transparent" BorderThickness="0" VerticalAlignment="Center" Click="Button_DownloadNr_Click" ToolTipService.ToolTip="{x:Bind DownloadText}" AutomationProperties.Name="{x:Bind DownloadText}" Visibility="{x:Bind DownloadVisibility}">
                                                     <FontIcon Glyph="&#xE896;" FontSize="14" />
                                                 </Button>
-                                                <Button Width="28" Height="28" MinWidth="0" MinHeight="0" Padding="4" Background="Transparent" BorderThickness="0" VerticalAlignment="Center" Click="Button_CheckNrUpdate_Click" ToolTipService.ToolTip="检查更新" AutomationProperties.Name="检查更新" Visibility="{x:Bind InstalledActionsVisibility}">
-                                                    <FontIcon Glyph="&#xE72C;" FontSize="14" />
+                                                <Button Width="28" Height="28" MinWidth="0" MinHeight="0" Padding="4" Background="Transparent" BorderThickness="0" VerticalAlignment="Center" Click="Button_DeleteNr_Click" ToolTipService.ToolTip="删除此 NR 版本" AutomationProperties.Name="删除此 NR 版本" Visibility="{x:Bind InstalledActionsVisibility}">
+                                                    <FontIcon Glyph="&#xE711;" FontSize="14" Foreground="#FFFF5252" />
                                                 </Button>
                                                 <Button Width="28" Height="28" MinWidth="0" MinHeight="0" Padding="4" Background="Transparent" BorderThickness="0" VerticalAlignment="Center" Click="Button_OpenNr_Click" ToolTipService.ToolTip="打开目录" AutomationProperties.Name="打开目录" IsEnabled="{x:Bind IsInstalled}" Visibility="{x:Bind InstalledActionsVisibility}">
                                                     <FontIcon Glyph="&#xE8B7;" FontSize="14" />
@@ -165,6 +171,7 @@
                 </ScrollViewer>
             </Grid>
         </Grid>
+        </ContentControl>
         <StackPanel Grid.Row="3" Spacing="4">
             <ProgressBar x:Name="ProgressBar_Overall"
                          Height="3"

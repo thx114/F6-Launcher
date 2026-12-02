@@ -452,7 +452,8 @@ public static class GameAddonPack
                 bool leave = preserveSettings && IsSettingsFile(entry.FileName) || (payloadChanged
                     ? !knownIdentity && HysxFileLink.IsUpToDate(entry.SourcePath, target)
                     : true);
-                if (HysxFileLink.IsNeuralRuntime(entry.SourcePath))
+                if (HysxFileLink.IsNeuralRuntime(entry.SourcePath) || (HysxFileLink.IsRuntimeBinary(entry.SourcePath)
+                    && HysxFileLink.SameVolume(entry.SourcePath, target)))
                     leave = HysxFileLink.AreHardLinked(entry.SourcePath, target);
                 if (leave)
                 {
@@ -463,7 +464,9 @@ public static class GameAddonPack
 
             try
             {
-                if (HysxFileLink.LinkOrCopy(entry.SourcePath, target))
+                if (HysxFileLink.IsRuntimeBinary(entry.SourcePath)
+                    ? HysxFileLink.DeployRuntimeBinary(entry.SourcePath, target)
+                    : HysxFileLink.LinkOrCopy(entry.SourcePath, target))
                 {
                     linked++;
                 }
@@ -472,7 +475,7 @@ public static class GameAddonPack
                     copied++;
                 }
             }
-            catch
+            catch when (!HysxFileLink.IsRuntimeBinary(entry.SourcePath))
             {
                 // 某一行的链接失败不该让整个包同步失败
             }

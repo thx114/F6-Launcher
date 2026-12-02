@@ -139,7 +139,7 @@ public static class OptiScalerRuntime
             {
                 string targetDir = Path.Combine(buildDirectory, subdir);
                 Directory.CreateDirectory(targetDir);
-                File.Copy(staging, Path.Combine(targetDir, DlssgFileName), overwrite: true);
+                HysxFileLink.LinkRequired(staging, Path.Combine(targetDir, DlssgFileName));
             }
 
             try
@@ -455,7 +455,7 @@ public static class OptiScalerRuntime
 
                     try
                     {
-                        File.Copy(source, target, overwrite: true);
+                        HysxFileLink.DeployRuntimeBinary(source, target);
                         return true;
                     }
                     catch (Exception copyEx)
@@ -936,12 +936,43 @@ Fsr2TranslationMode=2
 
     /// <summary>
     /// 原神 Bridge 的渲染精度不是注册表值，而是 Bridge DLL 目录旁的
-    /// <c>Dx11FsrBridge.render-scale.cache</c>。启动器按游戏设置写入选定精度。
+    /// <c>Dx11FsrBridge.render-scale.cache</c>。仅在用户手动应用精度时写入。
     /// </summary>
     public static IReadOnlyList<float> FsrBridgeRenderScales { get; } =
         Array.AsReadOnly(new[] { 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.9f, 0.999f });
 
-    public static bool EnsureFsrBridgeRenderScale(string? directory, float scale = 0.6f)
+    /// <summary>读取 Bridge 当前缓存的精度；缺失或不可读时保持未选择，不补默认值。</summary>
+    public static int ReadFsrBridgeRenderScaleIndex(string? directory)
+    {
+        if (string.IsNullOrWhiteSpace(directory))
+        {
+            return -1;
+        }
+
+        try
+        {
+            string path = Path.Combine(directory, "Dx11FsrBridge.render-scale.cache");
+            string[] tokens = File.ReadAllText(path).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            int index = -1;
+            // Bridge reads whitespace-separated key/value pairs, ignoring keys other than index.
+            for (int i = 0; i < tokens.Length; i += 2)
+            {
+                if (i + 1 == tokens.Length)
+                    return -1;
+                if (tokens[i] == "index"
+                    && !int.TryParse(tokens[i + 1], System.Globalization.NumberStyles.Integer,
+                        System.Globalization.CultureInfo.InvariantCulture, out index))
+                    return -1;
+            }
+            return (uint)index < FsrBridgeRenderScales.Count ? index : -1;
+        }
+        catch
+        {
+            return -1;
+        }
+    }
+
+    public static bool SetFsrBridgeRenderScale(string? directory, float scale)
     {
         if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
         {
@@ -1373,12 +1404,12 @@ Fsr2TranslationMode=2
                         continue;
                     }
 
-                    if (File.Exists(target) && new FileInfo(target).Length == new FileInfo(source).Length)
+                    if (HysxFileLink.AreHardLinked(source, target) || SameLengthWithDifferentContent(source, target))
                     {
                         continue;
                     }
 
-                    File.Copy(source, target, overwrite: true);
+                    HysxFileLink.DeployRuntimeBinary(source, target);
                     copied.Add(Path.GetRelativePath(buildDirectory, target));
                 }
                 catch
@@ -1749,13 +1780,15 @@ Fsr2TranslationMode=2
             string target = Path.Combine(targetDir, DlssgFileName);
             try
             {
-                if (File.Exists(target) && ReadFileVersion(target) >= bestVersion)
+                if (HysxFileLink.AreHardLinked(best, target)
+                    || (File.Exists(target) && (ReadFileVersion(target) > bestVersion
+                        || (ReadFileVersion(target) == bestVersion && SameLengthWithDifferentContent(best, target)))))
                 {
                     continue;
                 }
 
                 Directory.CreateDirectory(targetDir);
-                File.Copy(best, target, overwrite: true);
+                HysxFileLink.DeployRuntimeBinary(best, target);
             }
             catch
             {
@@ -2065,7 +2098,7 @@ Fsr2TranslationMode=2
                + $"[{section}]" + newline + replacement;
     }
 
-    /// <summary>目标缺失或大小不一致才复制；源不存在返回 false</summary>
+    /// <summary>使受管运行库共享文件 ID；非二进制继续沿用大小检查。</summary>
     private static bool CopyIfNeeded(string source, string target)    {
         if (!File.Exists(source))
         {
@@ -2074,6 +2107,12 @@ Fsr2TranslationMode=2
 
         try
         {
+            if (HysxFileLink.IsRuntimeBinary(source))
+            {
+                if (HysxFileLink.AreHardLinked(source, target) || SameLengthWithDifferentContent(source, target)) return false;
+                HysxFileLink.DeployRuntimeBinary(source, target);
+                return true;
+            }
             if (File.Exists(target) && new FileInfo(source).Length == new FileInfo(target).Length)
             {
                 return false;
@@ -2087,6 +2126,10 @@ Fsr2TranslationMode=2
             return false;
         }
     }
+
+    private static bool SameLengthWithDifferentContent(string source, string target) => File.Exists(target)
+        && new FileInfo(source).Length == new FileInfo(target).Length
+        && Dlls.NrRuntimeLibrary.Hash(source) != Dlls.NrRuntimeLibrary.Hash(target);
 
     /// <summary>找一份可用的源（跳过目标自己那个文件）</summary>
     public static string? FindSource(

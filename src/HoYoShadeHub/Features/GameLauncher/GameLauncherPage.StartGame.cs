@@ -60,9 +60,13 @@ public sealed partial class GameLauncherPage : PageBase
     /// <summary>「关闭游戏」进行中（防连点，控件侧禁用关闭按钮）</summary>
     [ObservableProperty]
     public partial bool IsClosingGame { get; set; }
+
+    [ObservableProperty]
+    public partial GameProcessDisplayState GameProcessDisplay { get; set; }
     partial void OnGameProcessChanged(Process? oldValue, Process? newValue)
     {
         processTimer?.Stop();
+        if (newValue is not null) BackgroundModeCoordinator.RegisterGame(newValue, CurrentGameId);
         if (!_isLauncherPageLoaded) return;
         if (processTimer is null)
         {
@@ -74,14 +78,29 @@ public sealed partial class GameLauncherPage : PageBase
         if (newValue != null)
         {
             processTimer?.Start();
-            RunningGameInfo = $"{newValue.ProcessName}.exe ({newValue.Id})";
-            RunningGameService.AddRuninngGame(CurrentGameBiz, newValue);
+            using var current = Process.GetCurrentProcess();
+            var inspection = GameProcessDiscovery.Inspect(newValue, current.SessionId);
+            UpdateGameProcessDisplay(newValue, inspection);
+            if (inspection.Status == GameProcessStatus.Running)
+                RunningGameService.AddRuninngGame(CurrentGameBiz, newValue);
         }
         else
         {
+            GameProcessDisplay = GameProcessDisplayState.NotRunning;
             RunningGameInfo = null;
             _logger.LogInformation("Game process exited");
         }
+    }
+
+    private void UpdateGameProcessDisplay(Process process, GameProcessInspection inspection)
+    {
+        GameProcessDisplay = GameProcessDiscovery.InspectDisplay(process, inspection);
+        RunningGameInfo = $"{process.ProcessName}.exe ({process.Id})" + (GameProcessDisplay switch
+        {
+            GameProcessDisplayState.NoWindow => "，进程仍在运行，未检测到游戏窗口",
+            GameProcessDisplayState.Unknown => "，状态无法确认" + (inspection.Detail is { } detail ? "：" + detail : ""),
+            _ => "",
+        });
     }
 
     
@@ -270,7 +289,10 @@ public sealed partial class GameLauncherPage : PageBase
         if (!IsPageRequestCurrent(_runningRequests, request, gameId)) return false;
         try
         {
-            var detectedProcess = await _gameLauncherService.GetGameProcessAsync(gameId);
+            string? targetName = await ResolveTargetProcessNameAsync();
+            if (string.IsNullOrWhiteSpace(targetName)) return false;
+            var match = GameProcessDiscovery.FindBlocking(targetName);
+            var detectedProcess = match?.Process;
             if (!IsPageRequestCurrent(_runningRequests, request, gameId))
             {
                 detectedProcess?.Dispose();
@@ -281,6 +303,12 @@ public sealed partial class GameLauncherPage : PageBase
             {
                 IsRocketMode = false;
                 GameState = GameState.GameIsRunning;
+                if (match!.Inspection.Status == GameProcessStatus.Unknown)
+                {
+                    _logger.LogWarning("Game process state unverified; launch blocked ({name}, {pid}, {detail})",
+                        GameProcess.ProcessName, GameProcess.Id, match.Inspection.Detail);
+                    return true;
+                }
                 _logger.LogInformation("Game is running ({name}, {pid})", GameProcess.ProcessName, GameProcess.Id);
 
                 // 这一局是外部启动器（火箭 / 官方启动器 / 命令行）起的：Hub 没参与启动，
@@ -294,7 +322,7 @@ public sealed partial class GameLauncherPage : PageBase
                 return true;
             }
         }
-        catch { }
+        catch (Exception ex) { _logger.LogWarning(ex, "Refresh game process state"); }
         return false;
     }
 
@@ -414,7 +442,9 @@ public sealed partial class GameLauncherPage : PageBase
         {
             if (GameProcess != null)
             {
-                if (GameProcess.HasExited)
+                using var current = Process.GetCurrentProcess();
+                var inspection = GameProcessDiscovery.Inspect(GameProcess, current.SessionId);
+                if (!inspection.BlocksLaunch)
                 {
                     StoreCurrentOptiScalerProfileOnExit("process-poll");
                     GameProcess = null;
@@ -422,6 +452,15 @@ public sealed partial class GameLauncherPage : PageBase
                     // 游戏没了：让背景（含视频）回来
                     WeakReferenceMessenger.Default.Send(new GameExitedMessage());
                     CheckGameVersion();
+                }
+                else if (GameProcessDisplay == GameProcessDisplayState.Unknown && inspection.Status == GameProcessStatus.Running)
+                {
+                    UpdateGameProcessDisplay(GameProcess, inspection);
+                    _ = CheckGameRunningAsync();
+                }
+                else
+                {
+                    UpdateGameProcessDisplay(GameProcess, inspection);
                 }
             }
         }
@@ -567,32 +606,6 @@ public sealed partial class GameLauncherPage : PageBase
         // 鸣潮：注册 exe 是启动器壳（Wuthering Waves.exe），要注/等的是它拉起的 Client-Win64-Shipping
         return ShadeBlacklistBypass.RemapInjectProcessName(_currentGameEntry, processName);
     }
-
-    /// <summary>
-    /// 这个游戏的进程当前是否在本会话运行。进程名按游戏条目 → 游戏库 → 内置表解析。
-    /// </summary>
-    private async Task<bool> IsTargetGameRunningAsync()
-    {
-        string? processName = await ResolveTargetProcessNameAsync();
-        if (string.IsNullOrWhiteSpace(processName))
-        {
-            return false;
-        }
-
-        string name = Path.GetFileNameWithoutExtension(processName);
-
-        try
-        {
-            int currentSessionId = Process.GetCurrentProcess().SessionId;
-            return Process.GetProcessesByName(name)
-                .Any(p => p.SessionId == currentSessionId);
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
 
 
     /// <summary>
@@ -753,15 +766,6 @@ public sealed partial class GameLauncherPage : PageBase
         bool optiScalerWanted = includeGameExtras && UseOptiScaler
                                 && CurrentGameId is { } wantedOptiGame
                                 && !string.IsNullOrWhiteSpace(AppConfig.GetSelectedOptiScalerDll(wantedOptiGame));
-        if (bridgeSpecForCleanup is not null && CurrentGameId is { } bridgeScaleGame
-            && OptiScalerRuntime.EnsureFsrBridgeRenderScale(Path.GetDirectoryName(bridgeSpecForCleanup.Path),
-                AppConfig.GetGenshinBridgeRenderScale(bridgeScaleGame)))
-        {
-            _logger.LogInformation("原神 FSR Bridge 渲染精度已应用为 {Scale}：{Directory}",
-                AppConfig.GetGenshinBridgeRenderScale(bridgeScaleGame),
-                Path.GetDirectoryName(bridgeSpecForCleanup.Path));
-        }
-
         if (bridgeSpecForCleanup is not null && !preserveFsrBridgeChain
             && OptiScalerRuntime.RemoveFsrBridgeChain(
                 Path.GetDirectoryName(bridgeSpecForCleanup.Path), out string? duplicateChainBackup))
@@ -817,6 +821,7 @@ public sealed partial class GameLauncherPage : PageBase
                 {
                     if (!OptiScalerProfiles.Activate(buildDirectory, gameKey))
                         throw new IOException("OptiScaler profile activation failed; game launch stopped.");
+                    F6ModSource.Prepare(optiGameId, buildDirectory);
                     _logger.LogInformation("OptiScaler ini profile activated: {Game} ({Build})", gameKey, buildDirectory);
                 }
 
@@ -959,7 +964,7 @@ public sealed partial class GameLauncherPage : PageBase
         }
 
         // Local last-injection trial: XXMI is appended after ordinary graphics injection operations.
-        if (UseXxmiInject && CurrentGameId is { } xxmiGameId)
+        if (UseExternalXxmi && CurrentGameId is { } xxmiGameId)
         {
             _logger.LogInformation("XXMI 已启用（{Game}）：模型注入由手动启动的 XXMI 负责，Hub 负责正常图形注入和游戏启动",
                 xxmiGameId.GameBiz);
@@ -1002,6 +1007,7 @@ public sealed partial class GameLauncherPage : PageBase
         }
 
         IsWaitProcessMode = true;
+        var backgroundWork = BackgroundModeCoordinator.BeginLaunchWork();
         _ = Task.Run(async () =>
         {
             try
@@ -1030,6 +1036,7 @@ public sealed partial class GameLauncherPage : PageBase
                     System.Threading.Interlocked.CompareExchange(ref _extraInjectCts, null, operation);
                     operation.Dispose();
                 }
+                backgroundWork.Dispose();
             }
         });
     }
@@ -1510,8 +1517,7 @@ public sealed partial class GameLauncherPage : PageBase
     {
         try
         {
-            string name = Path.GetFileNameWithoutExtension(processName);
-            return string.IsNullOrWhiteSpace(name) ? null : Process.GetProcessesByName(name).FirstOrDefault();
+            return GameProcessDiscovery.FindRunning(processName);
         }
         catch
         {
@@ -1559,12 +1565,14 @@ public sealed partial class GameLauncherPage : PageBase
     /// </summary>
     private async Task StartFpsUnlockAsync(TimeSpan processTimeout, TimeSpan moduleTimeout)
     {
+        using var backgroundWork = BackgroundModeCoordinator.BeginLaunchWork();
         if (CurrentGameId is not { } gameId || !UseFpsUnlock)
         {
             return;
         }
 
         StopFpsUnlocker();
+        await _backgroundFpsStop;
 
         byte[]? shellcode;
         (byte[] bytes, bool[] mask)? pattern;
@@ -1623,40 +1631,43 @@ public sealed partial class GameLauncherPage : PageBase
             return;
         }
 
-        FpsUnlocker unlocker = new(shellcode, pattern.Value);
-        bool ok;
+        F6Launcher.Background.BackgroundReply result;
         try
         {
-            ok = await unlocker.AttachAsync(game, FpsUnlockTarget, moduleTimeout);
+            result = await BackgroundModeCoordinator.SendAsync(new()
+            {
+                Command = "attach-fps",
+                Fps = new(game.Id, game.StartTime.ToUniversalTime().Ticks, FpsUnlockTarget,
+                    shellcode, pattern.Value.bytes, pattern.Value.mask, (int)moduleTimeout.TotalSeconds),
+            }, (int)moduleTimeout.TotalMilliseconds + 10000);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "FPS unlock attach failed");
-            ok = false;
+            _logger.LogError(ex, "FPS background attach failed");
+            result = new(false, ex.Message);
         }
-
+        bool ok = result.Success;
         if (ok)
         {
-            _fpsUnlocker = unlocker;
+            _backgroundFpsPid = game.Id;
             _logger.LogInformation("FPS unlock armed: {Target} fps (pid {Pid})", FpsUnlockTarget, game.Id);
             DispatcherQueue?.TryEnqueue(() => InAppToast.MainWindow?.Success("帧率解锁",
                 $"已把帧率上限同步为 {FpsUnlockTarget} fps（pid {game.Id}）。", 8000));
             return;
         }
 
-        if (unlocker.SkippedGameExited)
+        if (result.SkippedGameExited)
         {
             // 游戏在等主模块 / 附加期间被关了 —— 正常流程，不算失败，不弹错误
             _logger.LogInformation("FPS unlock skipped: game exited before attach (pid {Pid})", game.Id);
-            unlocker.Dispose();
             return;
         }
 
-        string detail = string.IsNullOrWhiteSpace(unlocker.LastError)
+        string detail = string.IsNullOrWhiteSpace(result.Error)
             ? "特征扫描或注入失败，游戏版本可能已更新。"
-            : unlocker.LastError!;
+            : result.Error!;
         _logger.LogWarning("FPS unlock failed: {Detail}", detail);
-        if (unlocker.PatternNotFound)
+        if (result.PatternNotFound)
         {
             // 特征对不上 = 本地数据大概率滞后于游戏版本；清掉同步戳，下次启动重新拉上游
             AppConfig.SetFpsUnlockDataVersion(gameId, null);
@@ -1664,7 +1675,6 @@ public sealed partial class GameLauncherPage : PageBase
         }
 
         DispatcherQueue?.TryEnqueue(() => InAppToast.MainWindow?.Error("帧率解锁", detail, 10000));
-        unlocker.Dispose();
     }
 
     /// <summary>
@@ -1714,10 +1724,24 @@ public sealed partial class GameLauncherPage : PageBase
         }
     }
 
+    private static int _backgroundFpsPid;
+    private static Task _backgroundFpsStop = Task.CompletedTask;
+
     private static void StopFpsUnlocker()
     {
         _fpsUnlocker?.Dispose();
         _fpsUnlocker = null;
+        int pid = System.Threading.Interlocked.Exchange(ref _backgroundFpsPid, 0);
+        if (pid > 0) _backgroundFpsStop = StopBackgroundFpsAsync(pid);
+    }
+
+    private static async Task StopBackgroundFpsAsync(int pid)
+    {
+        try { await BackgroundModeCoordinator.SendAsync(new()
+        {
+            Command = "stop-fps", Game = new(pid, 0, string.Empty, null, 0, [], [], [], null, []),
+        }); }
+        catch (Exception ex) { AppConfig.GetLogger<GameLauncherPage>().LogWarning(ex, "Stop background FPS session"); }
     }
 
     private void StopInjector(string reason)
@@ -1901,9 +1925,9 @@ public sealed partial class GameLauncherPage : PageBase
                 return true;
             }
 
-            HashSet<string> disabled = PackActionConsent.DisabledActions(gameId.GameBiz.Value, consentHash);
+            PackStepSelection selection = PackActionConsent.Selection(gameId.GameBiz.Value, consentHash);
             List<PackAutoAction> actions = [.. snapshot.LoadActions()
-                .Where(a => a.RunOnLaunch && !disabled.Contains(a.Name))];
+                .Where(a => a.RunOnLaunch && selection.HasEnabledSteps(a))];
             if (actions.Count == 0)
             {
                 return true;
@@ -1911,7 +1935,7 @@ public sealed partial class GameLauncherPage : PageBase
 
             GameEntry? capturedEntry = _currentGameEntry;
             ShadeHost? host = PluginHostLocator.Resolve(out _);
-            GameLaunchIniPreparation.EnsurePackActionTarget(capturedEntry, host, actions);
+            GameLaunchIniPreparation.EnsurePackActionTarget(capturedEntry, host, actions, selection.IsEnabled);
             GamePluginService? plugins = null;
             if (capturedEntry is not null)
             {
@@ -1969,6 +1993,7 @@ public sealed partial class GameLauncherPage : PageBase
     /// <summary>Observe optional model injection without holding up the graphics launch pipeline.</summary>
     private async Task ObserveXxmiInjectionAsync(int pid, GameId gameId, string? displayName)
     {
+        using var backgroundWork = BackgroundModeCoordinator.BeginLaunchWork();
         try
         {
             string? graphicsDll = XxmiInjector.FindLoader(gameId, displayName);
@@ -2019,11 +2044,12 @@ public sealed partial class GameLauncherPage : PageBase
         return _pageLaunchReservation;
     }
 
-    private Task<Process?> StartReservedCurrentGameAsync(GameId gameId, string? installPath = null) =>
-        _gameLauncherService.StartReservedGameAsync(gameId, ValidatePageLaunch(), installPath, _pageLaunchCts!.Token);
+    private Task<Process?> StartReservedCurrentGameAsync(GameId gameId, string? installPath = null, bool configurationPrepared = false) =>
+        _gameLauncherService.StartReservedGameAsync(gameId, ValidatePageLaunch(), installPath, _pageLaunchCts!.Token, configurationPrepared);
 
     private async Task StartGameAsync()
     {
+        using var backgroundWork = BackgroundModeCoordinator.BeginLaunchWork();
         using var cancellation = new System.Threading.CancellationTokenSource();
         GameLaunchReservation? reservation = null;
         try
@@ -2032,13 +2058,27 @@ public sealed partial class GameLauncherPage : PageBase
             if (_pageLaunchReservation is not null)
                 throw new InvalidOperationException("Game launch already in progress on this page.");
             if (SnapshotGameId() is not { } gameId) return;
-            if (UseOptiScaler) GameNrRuntimeService.PrepareOpti(gameId);
+            bool launchAzurThroughWeGame = IsAzurPromiliaWeGameEntry() && IsWeGameProtocolRegistered();
+            if ((!UseInjectMode && !UseExternalRocket) || launchAzurThroughWeGame)
+                GameLaunchGuard.EnsureCanStart(await ResolveTargetProcessNameAsync()
+                    ?? throw new InvalidOperationException("无法确认游戏进程名，已停止启动。"));
             reservation = GameLaunchReservation.Acquire(gameId.GameBiz.ToString(), cancellation.Token);
             _pageLaunchReservation = reservation;
             _pageLaunchCts = cancellation;
-            await StartGameCoreAsync();
+            if (UseOptiScaler)
+            {
+                var nrTiming = Stopwatch.StartNew();
+                await GameNrRuntimeService.PrepareOptiAsync(gameId, cancellation.Token);
+                ValidatePageLaunch();
+                _logger.LogInformation("Launch OptiScaler preparation {Game}: totalMs={TotalMs:F1}", gameId.GameBiz, nrTiming.Elapsed.TotalMilliseconds);
+            }
+            await StartGameCoreAsync(launchAzurThroughWeGame);
         }
         catch (OperationCanceledException) { }
+        catch (GameAlreadyRunningException ex)
+        {
+            await ShowLaunchBlockedAsync(ex);
+        }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Game launch reservation/preparation failed");
@@ -2055,11 +2095,14 @@ public sealed partial class GameLauncherPage : PageBase
         }
     }
 
-    private async Task StartGameCoreAsync()
+    private bool UseExternalXxmi => UseXxmiInject && !F6ModSource.IsActive(CurrentGameId);
+    private bool UseExternalRocket => UseRocket && !F6ModSource.IsActive(CurrentGameId);
+
+    private async Task StartGameCoreAsync(bool launchAzurThroughWeGame)
     {
         // Rocket owns process creation and GIMI. Exit before all Hub launch,
         // injector, automatic pack action, driver setting and chain-cleanup code.
-        if (UseRocket)
+        if (!launchAzurThroughWeGame && UseExternalRocket)
         {
             await PrepareRocketAsync();
             return;
@@ -2088,16 +2131,9 @@ public sealed partial class GameLauncherPage : PageBase
             }
 
             // 非注入模式：游戏进程已经在跑就阻止再启动（用户要求），避免双开 / 注入到旧实例
-            if (!UseInjectMode && await IsTargetGameRunningAsync())
-            {
-                string? processName = await ResolveTargetProcessNameAsync();
-                string name = string.IsNullOrWhiteSpace(processName) ? "游戏" : processName;
-                DispatcherQueue?.TryEnqueue(() => InAppToast.MainWindow?.Warning(
-                    "游戏已经在运行",
-                    $"检测到 {name} 的进程还在，先退出它再启动。",
-                    8000));
-                return;
-            }
+            if (!UseInjectMode || launchAzurThroughWeGame)
+                GameLaunchGuard.EnsureCanStart(await ResolveTargetProcessNameAsync()
+                    ?? throw new InvalidOperationException("无法确认游戏进程名，已停止启动。"));
 
             // 缺 DLSS5 的运行时（nvngx_dlssnr.dll）就先弹窗问一下：装了也白装，插件根本加载不了
             if (!await ConfirmDlssRuntimeAsync())
@@ -2137,6 +2173,12 @@ public sealed partial class GameLauncherPage : PageBase
             // **放统一入口**：以前挂在注入流程里，走别的启动路径的游戏（绝区零）就漏了。
             EnsureGameDlssgForMfg();
 
+            if (launchAzurThroughWeGame)
+            {
+                await StartAzurPromiliaThroughWeGameAsync();
+                return;
+            }
+
             // 鸣潮是自定义条目：不能送进通用 XXMI/HoYoPlay 路由。
             if (IsWutheringWavesCurrent)
             {
@@ -2155,7 +2197,7 @@ public sealed partial class GameLauncherPage : PageBase
             // the coexistence run identified by the user. Hub arms its injectors first.
             // 注入模式下也要先把「手动模式」的 XXMI 注入器架起来：它只等进程出现，游戏由用户自己的启动器拉起，
             // 和 Hub 注入模式的「等进程」是同一种模式。官方模式在注入模式下不成立（见 CanUseXxmiInject）。
-            if (UseXxmiInject && CurrentGameId is { } officialGame
+            if (UseExternalXxmi && CurrentGameId is { } officialGame
                 && (!UseInjectMode || AppConfig.GetXxmiLaunchMode(officialGame) == XxmiLaunchMode.Manual))
             {
                 string? closeError = await XxmiInjector.CloseExistingLaunchersAsync(System.Threading.CancellationToken.None);
@@ -2173,7 +2215,7 @@ public sealed partial class GameLauncherPage : PageBase
                 {
                     pairedSrmiLoader = XxmiInjector.FindLoader(officialGame, _currentGameEntry?.DisplayName);
                     pairedStarRailLaunch = StarRailXxmiLaunchRouting.CanUsePairedGraphicsLaunch(
-                        UseXxmiInject, UseInjectMode, UseStarwardLauncher, UseOptiScaler, UseModules,
+                        UseExternalXxmi, UseInjectMode, UseStarwardLauncher, UseOptiScaler, UseModules,
                         AppConfig.GetEnableDX12(officialGame.GameBiz), officialGame.GameBiz.Value, GameInstallPath,
                         AppConfig.GetSelectedOptiScalerDll(officialGame), pairedSrmiLoader)
                         && XxmiInjector.FindInjector(officialGame, _currentGameEntry?.DisplayName) is not null;
@@ -2379,15 +2421,23 @@ public sealed partial class GameLauncherPage : PageBase
             // its GIMI hook with a separate immediate batch LoadLibrary branch.
             // 例外：走有序注入链时 XXMI 已经设成 SKIP（它不再注入），这条早期批注入是本次
             // 唯一的外部注入，必须放行。
-            if (GenshinLaunchRouting.UseEarlyGraphicsLaunch(UseInjectMode, UseStarwardLauncher, UseXxmiInject && !orderedInjectChain)
+            if (GenshinLaunchRouting.UseEarlyGraphicsLaunch(UseInjectMode, UseStarwardLauncher, UseExternalXxmi && !orderedInjectChain)
                 && CurrentGameId is { } earlyGenshin
                 && ModuleRegistry.IsGenshin(earlyGenshin)
                 && UseOptiScaler
-                && UseModules
-                && !string.IsNullOrWhiteSpace(GameInstallPath))
+                && UseModules)
             {
-                string? earlyProcessName = await _gameLauncherService.GetGameExeNameAsync(earlyGenshin);
-                string earlyExe = Path.Combine(GameInstallPath!, earlyProcessName);
+                string earlyProcessName = await _gameLauncherService.GetGameExeNameAsync(earlyGenshin);
+                ValidatePageLaunch();
+                string? earlyDirectory = GameLauncherService.GetGameInstallPath(earlyGenshin);
+                if (string.IsNullOrWhiteSpace(earlyDirectory)
+                    || !File.Exists(Path.Combine(earlyDirectory, earlyProcessName)))
+                {
+                    InAppToast.MainWindow?.Error("原神安装路径无效",
+                        $"请在原神的安装路径设置里选择包含 {earlyProcessName} 的目录。", 12000);
+                    return;
+                }
+                string earlyExe = Path.Combine(earlyDirectory, earlyProcessName);
                 string? bridgePath = UseModules
                     ? ModuleRegistry.ResolveInjectionDlls(earlyGenshin)
                         .FirstOrDefault(x => ModuleRegistry.IsGenshinFsrBridgeDll(x.DllPath)).DllPath
@@ -2416,10 +2466,9 @@ public sealed partial class GameLauncherPage : PageBase
                         InAppToast.MainWindow?.Error("原神启动配置", "无法准备 OptiScaler 游戏配置，请检查包内配置和目录权限。", 10000);
                         return;
                     }
+                    F6ModSource.Prepare(earlyGenshin, buildDirectory);
                     string bridgeDirectory = Path.GetDirectoryName(bridgePath)!;
                     OptiScalerRuntime.EnsureFsrBridgeIni(bridgeDirectory);
-                    OptiScalerRuntime.EnsureFsrBridgeRenderScale(bridgeDirectory,
-                        AppConfig.GetGenshinBridgeRenderScale(earlyGenshin));
                     // This early-start branch injects either Bridge-only (Rocket/XXMI chain) or the
                     // complete ordered EXE batch below. Never leave an autoload entry that could
                     // make the Bridge load a second OptiScaler.
@@ -2471,11 +2520,11 @@ public sealed partial class GameLauncherPage : PageBase
                         isGenshin: ModuleRegistry.IsGenshin(earlyGenshin),
                         injectMode: UseInjectMode,
                         starward: UseStarwardLauncher,
-                        xxmiEnabled: UseXxmiInject,
+                        xxmiEnabled: UseExternalXxmi,
                         optiScalerEnabled: UseOptiScaler,
                         bridgeAvailable: !string.IsNullOrWhiteSpace(bridgePath) && File.Exists(bridgePath),
                         optiScalerAvailable: !string.IsNullOrWhiteSpace(optiPath) && File.Exists(optiPath),
-                        gameInstallPath: GameInstallPath);
+                        gameInstallPath: earlyDirectory);
                     if (orderedInjectChain)
                     {
                         var chainSteps = new List<OptiScalerRuntime.FsrBridgeChainStep>
@@ -2627,7 +2676,7 @@ public sealed partial class GameLauncherPage : PageBase
                     _gameLauncherService.EnsureGameIniReady(earlyGenshin);
                     ValidatePageLaunch();
                     GenshinEarlyLaunch.Result early = await GenshinEarlyLaunch.StartAsync(
-                        earlyExe, earlyArguments.Trim(), GameInstallPath!, bridgePath, ffx12Path, optiPath, earlyShadeDll,
+                        earlyExe, earlyArguments.Trim(), earlyDirectory, bridgePath, ffx12Path, optiPath, earlyShadeDll,
                         text => _logger.LogInformation("{Text}", text), chainOwnsStack, exeInjectionExtras);
                     if (early.Process is null)
                     {
@@ -2666,7 +2715,7 @@ public sealed partial class GameLauncherPage : PageBase
                             InAppToast.MainWindow?.Success(earlyShadeName, stackNote, 8000);
                         });
                     }
-                    if (UseXxmiInject)
+                    if (UseExternalXxmi)
                     {
                         _logger.LogInformation("XXMI 为可选模型注入；其状态不阻止 Bridge/OptiScaler/ReShade 正常加载");
                         _ = ObserveXxmiInjectionAsync(early.Process.Id, earlyGenshin, _currentGameEntry?.DisplayName);
@@ -2675,7 +2724,7 @@ public sealed partial class GameLauncherPage : PageBase
                 }
             }
 
-            if (UseXxmiInject)
+            if (UseExternalXxmi)
                 _logger.LogInformation("XXMI 手动交接完成：使用正常 Hub 注入器准备及游戏启动路径；跳过原神立即批量图形加载分支");
 
             // 「额外注入 DLL」不依赖注入模式：普通模式下 Hub 自己起游戏，进程一出现就注（用户要求）
@@ -2895,6 +2944,11 @@ public sealed partial class GameLauncherPage : PageBase
                 }
             }
         }
+        catch (GameAlreadyRunningException ex)
+        {
+            _extraInjectCts?.Cancel();
+            await ShowLaunchBlockedAsync(ex);
+        }
         catch (FileNotFoundException)
         {
             CheckGameVersion();
@@ -2903,6 +2957,13 @@ public sealed partial class GameLauncherPage : PageBase
         {
             _logger.LogError(ex, "Start game");
         }
+    }
+
+    private async Task ShowLaunchBlockedAsync(GameAlreadyRunningException exception)
+    {
+        _logger.LogWarning("Game launch blocked: {Reason}", exception.Message);
+        await CheckGameRunningAsync();
+        InAppToast.MainWindow?.Warning("已阻止重复启动", exception.Message + " 可使用左侧红色停止按钮。", 10000);
     }
 
     /// <summary>
@@ -2922,7 +2983,7 @@ public sealed partial class GameLauncherPage : PageBase
     ///
     /// <b>已知限制</b>：bat 会提权，我们不做 —— 游戏以管理员启动时注入会失败。
     /// </summary>
-    private async Task StartGameWithInjectModeAsync()
+    private async Task<bool> StartGameWithInjectModeAsync(bool validateBeforeArming = false)
     {
         try
         {
@@ -2948,9 +3009,10 @@ public sealed partial class GameLauncherPage : PageBase
                 {
                     _logger.LogWarning("Inject mode without shade: unknown process name for {Game}", CurrentGameId?.GameBiz);
                     InAppToast.MainWindow?.Error("注入模式", "不知道这个游戏的进程名 —— 先到「插件」页用「指定主程序…」选一下游戏 exe。", 8000);
-                    return;
+                    return false;
                 }
 
+                if (validateBeforeArming) ValidatePageLaunch();
                 StopInjector("要重新注入");
                 _logger.LogInformation("Inject mode without HoYoShade/OpenHoYoShade: only extra DLL / OptiScaler for {Process}", onlyExtraProcess);
                 StartExtraDllInjection(onlyExtraProcess);
@@ -2962,7 +3024,7 @@ public sealed partial class GameLauncherPage : PageBase
 
                 // 常驻提示 + 红色「停止」（用户要求：和「已启动 HoYoShade 注入器」那条一致）
                 ShowWaitProcessToast(onlyExtraProcess);
-                return;
+                return true;
             }
 
             bool useOpen = UseOpenHoYoShade && !UseHoYoShade;
@@ -2973,7 +3035,7 @@ public sealed partial class GameLauncherPage : PageBase
             {
                 _logger.LogWarning("{ShadeName} directory not found at {Path}", shadeName, shadePath);
                 InAppToast.MainWindow?.Error(string.Format(Lang.GameLauncher_ShaderNotInstalled, shadeName));
-                return;
+                return false;
             }
 
             string injectExePath = Path.Combine(shadePath, "inject.exe");
@@ -2981,7 +3043,7 @@ public sealed partial class GameLauncherPage : PageBase
             {
                 _logger.LogWarning("inject.exe not found at {Path}", injectExePath);
                 InAppToast.MainWindow?.Error(string.Format(Lang.GameLauncher_InjectExeNotFound, shadeName));
-                return;
+                return false;
             }
 
             // 1. 该游戏没有 ReShade.ini → 先让 INIBuild 生成模板（就是 bat 里的第一步）
@@ -3008,7 +3070,7 @@ public sealed partial class GameLauncherPage : PageBase
 
             // 1.5 游戏 ini 里的绝对路径如果指向别的 HoYoShade（换过启动器 / 换过用户数据目录），指回来。
             //     用户的原话：「应该用哪个启动器，ini 就对应到哪才对」。
-            AlignGameIniPaths(shadePath);
+            await AlignGameIniPathsAsync(shadePath);
 
             // 2. 进程名：优先用游戏条目里的 exe 文件名（用户自己选的），其次 Hub 的映射，最后内置表
             string? processName = _currentGameEntry?.ProcessName;
@@ -3030,7 +3092,7 @@ public sealed partial class GameLauncherPage : PageBase
             {
                 _logger.LogWarning("Inject mode: unknown process name for {Game}", CurrentGameId?.GameBiz);
                 InAppToast.MainWindow?.Error("注入模式", "不知道这个游戏的进程名 —— 先到「插件」页用「指定主程序…」选一下游戏 exe。", 8000);
-                return;
+                return false;
             }
 
             // 2.4 鸣潮：注册 exe 是启动器壳，真正要注的是 Client-Win64-Shipping（inject.exe 黑名单进程，见 2.6）
@@ -3047,7 +3109,7 @@ public sealed partial class GameLauncherPage : PageBase
                 {
                     _logger.LogWarning("ReShade64.dll not found in {ShadeName} at {Path}", shadeName, shadeDll);
                     InAppToast.MainWindow?.Error(string.Format(Lang.GameLauncher_InjectExeNotFound, shadeName));
-                    return;
+                    return false;
                 }
 
                 // 真身目录（官方 PC 版 <安装>\Wuthering Waves Game\Client\Binaries\Win64，各渠道层级见
@@ -3069,6 +3131,7 @@ public sealed partial class GameLauncherPage : PageBase
                     }
                 }
 
+                if (validateBeforeArming) ValidatePageLaunch();
                 StopInjector("要重新注入");
                 _logger.LogInformation(
                     "Inject mode: {Process} is on inject.exe's hardcoded blacklist — Hub injects {ShadeName} ReShade64.dll itself",
@@ -3081,7 +3144,7 @@ public sealed partial class GameLauncherPage : PageBase
                     _ = StartFpsUnlockAsync(TimeSpan.FromMinutes(20), TimeSpan.FromSeconds(60));
                 }
 
-                return;
+                return true;
             }
 
             // 2.5 插件（HoYoShade / ReShade）注入时机：游戏**已经在跑**时，先等它稳一稳再起 inject.exe
@@ -3103,6 +3166,7 @@ public sealed partial class GameLauncherPage : PageBase
             }
 
             // 3. 再点一次开始游戏 / 换游戏：先把上一个注入器停掉（用户要求）
+            if (validateBeforeArming) ValidatePageLaunch();
             StopInjector("要重新注入");
 
             _logger.LogInformation("Inject mode: starting {ShadeName} injector for {Process}", shadeName, processName);
@@ -3122,7 +3186,7 @@ public sealed partial class GameLauncherPage : PageBase
                     _logger.LogError("{ShadeName} injector failed to start or timed out", shadeName);
                     InAppToast.MainWindow?.Error(string.Format(Lang.GameLauncher_InjectorStartFailed, shadeName, "timeout"));
                 }
-                return;
+                return false;
             }
 
             // 4. 「已启动 HoYoShade 注入器」：常驻提示（注入器在跑就一直挂着），
@@ -3137,7 +3201,9 @@ public sealed partial class GameLauncherPage : PageBase
             {
                 _ = StartFpsUnlockAsync(TimeSpan.FromMinutes(20), TimeSpan.FromSeconds(60));
             }
+            return true;
         }
+        catch (OperationCanceledException) when (validateBeforeArming) { throw; }
         catch (FileNotFoundException)
         {
             CheckGameVersion();
@@ -3146,6 +3212,80 @@ public sealed partial class GameLauncherPage : PageBase
         {
             _logger.LogError(ex, "Start game with inject mode");
             InAppToast.MainWindow?.Error("注入模式启动失败：" + ex.Message, null, 8000);
+        }
+        return false;
+    }
+
+    private const string AzurPromiliaExecutable = "AzurPromilia.exe";
+    private const string AzurPromiliaWeGameUri = "wegame://action=StartFor&game_id=2002738/";
+
+    private bool IsAzurPromiliaWeGameEntry() => _currentGameEntry is { IsCustom: true, ProcessName: { } processName }
+        && string.Equals(processName, AzurPromiliaExecutable, StringComparison.OrdinalIgnoreCase);
+
+    private static string? GetWeGameProtocolCommand()
+    {
+        using var protocol = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey("wegame");
+        using var command = protocol?.OpenSubKey(@"shell\open\command");
+        return protocol?.GetValue("URL Protocol") is not null ? command?.GetValue(null) as string : null;
+    }
+
+    private static bool IsWeGameProtocolRegistered() => !string.IsNullOrWhiteSpace(GetWeGameProtocolCommand());
+
+    private static void DispatchAzurPromiliaWeGameLink()
+    {
+        // Keep WeGame's action, game_id and trailing slash intact by passing the link as one argument
+        // to the executable named by the registered WeGame command ("...\wegame.exe" "%1").
+        var handler = System.Text.RegularExpressions.Regex.Match(GetWeGameProtocolCommand() ?? "",
+            """^\s*(?:"(?<exe>[^"]+)"|(?<exe>[^\s"]+))\s+(?:"%[1Ll]"|%[1Ll])\s*\z""");
+        string executable = Environment.ExpandEnvironmentVariables(handler.Groups["exe"].Value);
+        if (!Path.IsPathFullyQualified(executable) || !File.Exists(executable)
+            || !string.Equals(Path.GetFileName(executable), "wegame.exe", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("The registered WeGame protocol command is missing or unsupported.");
+
+        var startInfo = new ProcessStartInfo(executable) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(executable)! };
+        startInfo.ArgumentList.Add(AzurPromiliaWeGameUri);
+        Process.Start(startInfo)?.Dispose();
+    }
+
+    private async Task StartAzurPromiliaThroughWeGameAsync()
+    {
+        ValidatePageLaunch();
+        GameLaunchGuard.EnsureCanStart(AzurPromiliaExecutable);
+        if (!await StartGameWithInjectModeAsync(validateBeforeArming: true)) return;
+        ValidatePageLaunch();
+
+        var cancellationToken = _pageLaunchCts!.Token;
+        var waitingToast = _injectorToast;
+        try
+        {
+            // If the user already started it while the injector was being prepared, do not ask WeGame to start it again.
+            using (Process? alreadyStarted = FindRunningProcess(AzurPromiliaExecutable))
+                if (alreadyStarted is not null) return;
+
+            DispatchAzurPromiliaWeGameLink();
+            cancellationToken.ThrowIfCancellationRequested();
+            _logger.LogInformation("WeGame StartFor link sent for Azur Promilia: {Link}", AzurPromiliaWeGameUri);
+            var wait = Stopwatch.StartNew();
+            while (wait.Elapsed < TimeSpan.FromSeconds(20))
+            {
+                using Process? game = FindRunningProcess(AzurPromiliaExecutable);
+                if (game is not null)
+                {
+                    _logger.LogInformation("WeGame launch detected Azur Promilia (PID {Pid})", game.Id);
+                    return;
+                }
+                if (waitingToast?.IsOpen == false) return;
+                await Task.Delay(500, cancellationToken);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { return; }
+        catch (Exception ex) { _logger.LogWarning(ex, "Cannot open the Azur Promilia WeGame launch URL"); }
+
+        if (!cancellationToken.IsCancellationRequested && waitingToast?.IsOpen != false)
+        {
+            _logger.LogInformation("Azur Promilia was not detected after the WeGame request; waiting for manual start");
+            InAppToast.MainWindow?.Warning("未检测到蓝色星原启动",
+                "注入已就绪。请在 WeGame 中打开《蓝色星原：旅谣》，点击「启动游戏」。", 10000);
         }
     }
 
@@ -3158,44 +3298,18 @@ public sealed partial class GameLauncherPage : PageBase
     /// 「缺 nvngx_dlssnr.dll」是真的，游戏运行时也确实加载不到。这里在启动/注入前对一次。
     /// </para>
     /// </summary>
-    private void AlignGameIniPaths(string shadePath)
+    private async Task<bool> AlignGameIniPathsAsync(string shadePath)
     {
-        try
-        {
-            if (_currentGameEntry?.ReShadeIniPath is not { } gameIni || !File.Exists(gameIni))
-            {
-                return;
-            }
-
-            ShadeHost? host = ShadeHostLocator.FromShadeRoot(shadePath);
-            if (host is null)
-            {
-                return;
-            }
-
-            // 需求3：启动/注入前先把「每游戏插件包」拼好（这个游戏给插件选过版本才会有）。
-            // 顺序很重要：拼包会把 AddonPath 指到包目录，紧接着的 Align 会认出 pack.json 并跳过它，
-            // 不会把每游戏选版本悄悄改回共享目录。
-            GameAddonPackService.Sync(CurrentGameId, _currentGameEntry, host);
-
-            ShadePathAlignResult align = ShadePathAligner.Align(gameIni, host);
-            GameIniBootstrap.Ensure(_currentGameEntry, host, GameLauncherService.UsesGenshinFinalDx12(CurrentGameId), GameLauncherService.UsesStarRailFinalDx12(CurrentGameId));
-            if (CurrentGameId is { } settingsGameId) ReShadeLauncherSettings.Apply(settingsGameId, gameIni);
-            if (!align.Changed)
-            {
-                return;
-            }
-
-            _logger.LogInformation("ReShade.ini paths re-pointed from {Old} to {New}: {Keys}",
-                align.PreviousRoot, host.RootPath, string.Join(", ", align.ChangedKeys));
-            InAppToast.MainWindow?.Information("ReShade.ini",
-                $"这份 ini 原来指向 {align.PreviousRoot}，已改成当前 HoYoShade：{host.RootPath}（{string.Join("、", align.ChangedKeys)}）",
-                8000);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Align ReShade.ini paths");
-        }
+        if (SnapshotGameId() is not { } gameId) return false;
+        var entry = _currentGameEntry;
+        ShadeHost? host = ShadeHostLocator.FromShadeRoot(shadePath);
+        if (host is null) return false;
+        var reservation = ValidatePageLaunch();
+        var token = _pageLaunchCts!.Token;
+        bool prepared = await Task.Run(() => _gameLauncherService.EnsureGameIniReady(gameId, entry, host), token);
+        reservation.Validate(gameId.GameBiz.ToString(), token);
+        ValidatePageLaunch();
+        return prepared;
     }
 
     /// <summary>鸣潮专用：DLL 留在 Hub，由 DllInjector 等客户端窗口后加载，绝不调用 inject.exe。</summary>
@@ -3245,7 +3359,7 @@ public sealed partial class GameLauncherPage : PageBase
         // 不关闭用户的 XXMI，不通过 HoYoPlay 解析自定义 id。
         bool manualXxmi = AppConfig.GetXxmiLaunchMode(game) == XxmiLaunchMode.Manual;
         string clientExe = Path.Combine(directory, WutheringLaunchPaths.ClientProcessName + ".exe");
-        if (UseXxmiInject)
+        if (UseExternalXxmi)
         {
             string configError = XxmiInjector.PrepareManualMode(game, _currentGameEntry.DisplayName,
                 Path.GetFileName(clientExe), manual: manualXxmi);
@@ -3274,7 +3388,7 @@ public sealed partial class GameLauncherPage : PageBase
             _logger.LogInformation("鸣潮注入模式：等待用户启动客户端；窗口就绪后加载选中的 DLL");
             return;
         }
-        if (UseXxmiInject && !manualXxmi)
+        if (UseExternalXxmi && !manualXxmi)
         {
             ValidatePageLaunch();
             var launch = XxmiInjector.LaunchOfficialBaseline(game, _currentGameEntry.DisplayName, clientExe);
@@ -3491,7 +3605,7 @@ public sealed partial class GameLauncherPage : PageBase
             }
 
             // 这份 ini 里的绝对路径如果指向别的 HoYoShade，先指回当前这个 —— 否则游戏加载的是别人家的插件目录
-            AlignGameIniPaths(shadePath);
+            bool configurationPrepared = await AlignGameIniPathsAsync(shadePath);
 
             var gameInstallPath = GameLauncherService.GetGameInstallPath(CurrentGameId);
             if (string.IsNullOrWhiteSpace(gameInstallPath))
@@ -3542,7 +3656,7 @@ public sealed partial class GameLauncherPage : PageBase
                         : "在 HoYoShade 注入器黑名单里",
                     shadeName);
 
-                var bypassProcess = await StartReservedCurrentGameAsync(CurrentGameId, gameInstallPath);
+                var bypassProcess = await StartReservedCurrentGameAsync(CurrentGameId, gameInstallPath, configurationPrepared);
                 if (bypassProcess is null)
                 {
                     InAppToast.MainWindow?.Error(Lang.GameLauncher_GameLaunchFailed);
@@ -3581,7 +3695,7 @@ public sealed partial class GameLauncherPage : PageBase
             _logger.LogInformation("{ShadeName} injector is ready, launching game...", shadeName);
 
             // Injector is ready and waiting for game process - now launch the game
-            var gameProcess = await StartReservedCurrentGameAsync(CurrentGameId, gameInstallPath);
+            var gameProcess = await StartReservedCurrentGameAsync(CurrentGameId, gameInstallPath, configurationPrepared);
 
             if (gameProcess != null)
             {

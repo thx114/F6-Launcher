@@ -13,8 +13,8 @@ namespace HoYoShadeHub.PortableLauncher;
 /// </para>
 /// <list type="number">
 /// <item>读同目录 <c>version.ini</c> 里的 <c>exe_path</c>，把参数原样传给它跑起来；</item>
-/// <item>没有 version.ini 就扫 <c>app-*</c> 子目录，挑最新那个 <c>HoYoShadeHub.exe</c>；</item>
-/// <item>保留其它 <c>app-*</c> 目录供回退；启动不承担旧版本清理。</item>
+/// <item>没有 version.ini 就扫 <c>app-*</c> 子目录，挑最新的 <c>F6Launcher.exe</c>，兼容旧文件名；</item>
+/// <item>旧目录由新界面成功加载后的后台任务回收，保留当前版、一个回退版和运行中的版本。</item>
 /// <item>什么都找不到 → 弹窗问要不要去下载。</item>
 /// </list>
 ///
@@ -24,8 +24,7 @@ namespace HoYoShadeHub.PortableLauncher;
 /// </para>
 ///
 /// <para>
-/// 附带一个作用：App 判定「便携版」的依据就是**父目录里存在 HoYoShadeHub.exe**
-/// （见 AppConfig），所以这个文件同时也是那个标记。
+/// App 与 RPC 优先以父目录里的 F6Launcher.exe 识别便携包，兼容已安装的旧入口。
 /// </para>
 /// </summary>
 internal static class Program
@@ -77,13 +76,13 @@ internal static class Program
             if (targetExe is null)
             {
                 int answer = MessageBoxW(IntPtr.Zero,
-                    "HoYoShade Hub files not found.\r\nWould you like to download it now?\r\nhttps://github.com/DuolaD/HoYoShade-Hub",
-                    "HoYoShade Hub",
+                    "F6 Launcher files not found.\r\nWould you like to download it now?\r\nhttps://github.com/thx114/HoYoShadeHub-DLSS5",
+                    "F6 Launcher",
                     MB_ICONWARNING | MB_OKCANCEL);
 
                 if (answer == IDOK)
                 {
-                    ShellExecuteW(IntPtr.Zero, null, "https://github.com/DuolaD/HoYoShade-Hub", null, null, 1);
+                    ShellExecuteW(IntPtr.Zero, null, "https://github.com/thx114/HoYoShadeHub-DLSS5", null, null, 1);
                 }
 
                 return 1;
@@ -231,17 +230,16 @@ internal static class Program
 
             foreach (string folder in Directory.EnumerateDirectories(baseFolder, "app-*"))
             {
-                string exe = PortableUpdatePolicy.GetArchiveTarget(baseFolder, Path.GetFileName(folder) + "/HoYoShadeHub.exe");
-                if (!File.Exists(exe))
+                foreach (string fileName in new[] { "F6Launcher.exe", "HoYoShadeHub.exe" })
                 {
-                    continue;
-                }
-
-                DateTime time = File.GetLastWriteTimeUtc(exe);
-                if (time > bestTime)
-                {
-                    best = exe;
-                    bestTime = time;
+                    string exe = PortableUpdatePolicy.GetArchiveTarget(baseFolder, Path.GetFileName(folder) + "/" + fileName);
+                    if (!File.Exists(exe)) continue;
+                    DateTime time = File.GetLastWriteTimeUtc(exe);
+                    if (time > bestTime)
+                    {
+                        best = exe;
+                        bestTime = time;
+                    }
                 }
             }
 

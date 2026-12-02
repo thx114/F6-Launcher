@@ -33,7 +33,7 @@ internal static class DownloadServiceTests
             using var client = new HttpClient(handler);
             bool threw = false;
             try { await new DownloadService(client).DownloadToFileAsync(url, target, hash); }
-            catch (Exception ex) when (ex is InvalidDataException or HttpRequestException) { threw = true; }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or HttpRequestException) { threw = true; }
             Check(threw == shouldFail && await File.ReadAllTextAsync(target) == expected
                 && handler.Requests == expectedRequests, name);
         }
@@ -88,7 +88,20 @@ internal static class DownloadServiceTests
                 return result;
             }, "fresh", 2);
             await Scenario("fresh-truncated", null, "", (_, _) =>
-            { var result = Full("x"); result.Content.Headers.ContentLength = 9; return result; }, "old-target", 1, true);
+            { var result = Full("x"); result.Content.Headers.ContentLength = 9; return result; }, "old-target", 3, true);
+            await Scenario("transport-eof-resumes", null, "", (request, n) =>
+            {
+                if (n == 1)
+                {
+                    var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new InterruptedStream()) };
+                    response.Content.Headers.ContentLength = 6;
+                    response.Headers.ETag = new EntityTagHeaderValue(etag);
+                    return response;
+                }
+                Check(request.Headers.Range?.Ranges.Single().From == 3
+                    && request.Headers.IfRange?.EntityTag?.ToString() == etag, "transport retry resumes with the saved validator");
+                return Partial(3, 5, 6);
+            }, "abcdef", 2);
             await Scenario("fresh-unrequested-partial", null, "", (_, _) => Partial(0, 2, 6, "abc"), "old-target", 1, true);
             await Scenario("error-response", null, "", (_, _) => Response(HttpStatusCode.BadGateway, "bad"), "old-target", 1, true);
             await Scenario("hash-mismatch", null, "", (_, _) => Full(), "old-target", 1, true, new string('0', 64));
@@ -109,6 +122,13 @@ internal static class DownloadServiceTests
 
     private static HttpResponseMessage Response(HttpStatusCode status, string body) =>
         new(status) { Content = new ByteArrayContent(Encoding.UTF8.GetBytes(body)) };
+
+    private sealed class InterruptedStream() : MemoryStream("abc"u8.ToArray())
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            Position < Length ? base.ReadAsync(buffer, cancellationToken)
+                : ValueTask.FromException<int>(new IOException("Unexpected EOF from transport stream."));
+    }
 
     private sealed class FakeHandler(Func<HttpRequestMessage, int, HttpResponseMessage> respond) : HttpMessageHandler
     {

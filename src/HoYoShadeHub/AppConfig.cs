@@ -48,7 +48,7 @@ public static class AppConfig
     public static readonly JsonSerializerOptions JsonSerializerOptions = new JsonSerializerOptions { WriteIndented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
 
-    public static string HoYoShadeHubExecutePath => Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "HoYoShadeHub.exe");
+    public static string HoYoShadeHubExecutePath => Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "F6Launcher.exe");
 
 
 
@@ -63,8 +63,8 @@ public static class AppConfig
 
             IsAppInRemovableStorage = DriveHelper.IsDeviceRemovableOrOnUSB(AppContext.BaseDirectory);
             string? parentFolder = new DirectoryInfo(AppContext.BaseDirectory).Parent?.FullName;
-            string launcherExe = Path.Join(parentFolder, "HoYoShadeHub.exe");
-            if (Directory.Exists(parentFolder) && File.Exists(launcherExe))
+            string? launcherExe = HoYoShadeHub.Core.IO.PortableLauncherLocation.Find(parentFolder);
+            if (launcherExe is not null)
             {
                 IsPortable = true;
                 InstallType = HoYoShadeHub.RPC.Update.Metadata.InstallType.Portable;
@@ -650,7 +650,7 @@ public static class AppConfig
                 config.RemoveAllLoggers();
                 config.ConfigureHttpClient(client =>
                 {
-                    client.DefaultRequestHeaders.Add("User-Agent", $"HoYoShadeHub/{AppVersion}");
+                    client.DefaultRequestHeaders.Add("User-Agent", $"F6Launcher/{AppVersion}");
                     client.DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrHigher;
                 });
                 config.ConfigurePrimaryHttpMessageHandler(() => DohService.CreateSocketsHttpHandler());
@@ -1300,29 +1300,31 @@ public static class AppConfig
     /// 现在读写同一个键 DownloadServer_V3；老键只在第一次读时用来做迁移。
     /// </para>
     /// </summary>
+    private static int NormalizeForkDownloadServer(int value) => value is 1 or 2 or 3 ? 0 : value;
+
     public static int DownloadServer
     {
         get
         {
             if (HasValue("DownloadServer_V3"))
             {
-                return GetValue(-1, "DownloadServer_V3");
+                return NormalizeForkDownloadServer(GetValue(-1, "DownloadServer_V3"));
             }
 
             // 迁移：老配置里哪份设过就用哪份（框架那份才是下载卡片用的，优先）
             if (HasValue("HoYoShadeFrameworkDownloadServer_V2"))
             {
-                return GetValue(-1, "HoYoShadeFrameworkDownloadServer_V2");
+                return NormalizeForkDownloadServer(GetValue(-1, "HoYoShadeFrameworkDownloadServer_V2"));
             }
 
             if (HasValue("LauncherUpdateDownloadServer_V2"))
             {
-                return GetValue(-1, "LauncherUpdateDownloadServer_V2");
+                return NormalizeForkDownloadServer(GetValue(-1, "LauncherUpdateDownloadServer_V2"));
             }
 
             return -1;
         }
-        set => SetValue(value, "DownloadServer_V3");
+        set => SetValue(NormalizeForkDownloadServer(value), "DownloadServer_V3");
     }
 
     /// <summary>启动器自身更新用的服务器  和 DownloadServer 是同一个设置</summary>
@@ -1851,6 +1853,16 @@ public static class AppConfig
         => SetValue(version, $"nr_version_{consumer}_{gameId.GameBiz}");
 
     /// <summary>这个游戏实际要注入的 OptiScaler DLL（没开总开关 / 没选 / 那个构建没了 → null）</summary>
+    internal static Extensions.Services.OptiScalerBuild? ResolveSelectedOptiBuild(GameId? gameId)
+    {
+        string root = OptiScalerRootPath;
+        if (root.Length == 0) return null;
+        var library = new Extensions.Services.OptiScalerLibrary(root);
+        string? id = gameId is null ? null : GetSelectedOptiScalerId(gameId);
+        var selected = string.IsNullOrWhiteSpace(id) ? null : library.List(includeDirectorySize: false).FirstOrDefault(b => b.Id == id);
+        return selected ?? library.GetSelected(includeDirectorySize: false);
+    }
+
     public static string? GetSelectedOptiScalerDll(GameId? gameId)
     {
         try
@@ -1861,18 +1873,7 @@ public static class AppConfig
                 return null;
             }
 
-            var library = new Extensions.Services.OptiScalerLibrary(root);
-            string? id = gameId is null ? null : GetSelectedOptiScalerId(gameId);
-
-            // 这个游戏选过就用那个构建；没选过 / 选的那个已经被删了，退回全局选择
-            // （state.json 里那个「选中的构建」），老配置不至于突然失效
-            Extensions.Services.OptiScalerBuild? build = null;
-            if (!string.IsNullOrWhiteSpace(id))
-            {
-                build = library.List().FirstOrDefault(b => b.Id == id);
-            }
-
-            build ??= library.GetSelected();
+            var build = ResolveSelectedOptiBuild(gameId);
             if (build is null || !IsOptiScalerBuildEnabled(build.Id))
             {
                 return null;
@@ -2282,17 +2283,6 @@ public static class AppConfig
         SetValue(Math.Clamp(value, 60, 1000), BuildLaunchOptionKey(gameId, "fps_unlock_target"));
     }
 
-    public static int GetGenshinBridgeRenderScaleIndex(GameId gameId) =>
-        Math.Clamp(GetValue(4, BuildLaunchOptionKey(gameId, "genshin_bridge_render_scale_index")),
-            0, OptiScalerRuntime.FsrBridgeRenderScales.Count - 1);
-
-    public static float GetGenshinBridgeRenderScale(GameId gameId) =>
-        OptiScalerRuntime.FsrBridgeRenderScales[GetGenshinBridgeRenderScaleIndex(gameId)];
-
-    public static void SetGenshinBridgeRenderScaleIndex(GameId gameId, int value) =>
-        SetValue(Math.Clamp(value, 0, OptiScalerRuntime.FsrBridgeRenderScales.Count - 1),
-            BuildLaunchOptionKey(gameId, "genshin_bridge_render_scale_index"));
-
     /// <summary>帧率解锁数据已同步到的游戏版本（shellcode 按游戏版本适配），按游戏记</summary>
     public static string? GetFpsUnlockDataVersion(GameId gameId)
         => GetValue<string>(default, BuildLaunchOptionKey(gameId, "fps_unlock_data_version"));
@@ -2329,6 +2319,12 @@ public static class AppConfig
 
     public static void SetModBrowserUseRocket(GameId gameId, bool value) =>
         SetValue(value, BuildLaunchOptionKey(gameId, "mod_browser_use_rocket"));
+    public static string? GetModBrowserScanFolder(GameId gameId, bool rocket) =>
+        GetValue<string>(null, BuildLaunchOptionKey(gameId, rocket ? "mod_scan_rocket" : "mod_scan_xxmi"));
+
+    public static void SetModBrowserScanFolder(GameId gameId, bool rocket, string? directory) =>
+        SetValue(directory, BuildLaunchOptionKey(gameId, rocket ? "mod_scan_rocket" : "mod_scan_xxmi"));
+
     public static string? RocketConfigPath
     {
         get => GetValue<string>(null, "hysx_rocket_config_path");
@@ -2539,6 +2535,12 @@ public static class AppConfig
     #region Setting Method
 
 
+
+    public static bool GameLightweightMode
+    {
+        get => GetValue(true);
+        set => SetValue(value);
+    }
 
     private static Dictionary<string, string?> _settingCache;
 

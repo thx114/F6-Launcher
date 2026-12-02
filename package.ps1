@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     通用构建与打包脚本：发布主程序并打成便携版（含 zip）。
 
@@ -6,12 +6,12 @@
     产出便携版目录结构：
 
         <Output>\
-        ├─ HoYoShadeHub.exe       外层启动器（自包含单文件，双击入口）
-        ├─ version.ini            exe_path=app-<版本>\HoYoShadeHub.exe
-        └─ app-<版本>\            主程序（dotnet publish，自包含、ReadyToRun）
+        ├─ F6Launcher.exe         外层启动器（自包含单文件，双击入口）
+        ├─ version.ini            指向 app-<版本>\HoYoShadeHub.exe（兼容旧更新器）
+        └─ app-<版本>\            主程序及旧更新器所需的内部兼容入口
 
     同时生成 zip：
-        build\release\HoYoShadeHub_Portable_<版本>_<架构>.zip
+        build\release\F6Launcher_Portable_<版本>_<架构>.zip
 
     注意：
     - zip 使用 .NET ZipArchive 逐条写入，条目名强制使用正斜杠。
@@ -68,7 +68,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 $repoRoot = $PSScriptRoot
-. (Join-Path $repoRoot 'tools\package-storage.ps1')
+. (Join-Path $repoRoot 'lib\build\package-storage.ps1')
+. (Join-Path $repoRoot 'lib\build\package-licenses.ps1')
 $packageCleanup = [System.Collections.Generic.List[object]]::new()
 $ownsStaging = $false
 $ordinarySucceeded = $false
@@ -98,6 +99,9 @@ function Resolve-DotNet {
         return $userLocal
     }
 
+    $repoLocal = Join-Path $repoRoot ".dotnet10\dotnet.exe"
+    if (Test-Path -LiteralPath $repoLocal) { return $repoLocal }
+
     $onPath = Get-Command dotnet -ErrorAction SilentlyContinue
     if ($onPath) {
         $v = & $onPath.Source --version 2>$null
@@ -110,8 +114,10 @@ function Resolve-DotNet {
 }
 
 Push-Location $repoRoot
+$previousDotNet = $env:HYSHADE_DOTNET
 try {
     $dotnet = Resolve-DotNet -Explicit $DotNet
+    $env:HYSHADE_DOTNET = $dotnet
     $env:DOTNET_ROOT = Split-Path $dotnet -Parent
     $env:DOTNET_CLI_UI_LANGUAGE = "en"
     $env:DOTNET_NOLOGO = "1"
@@ -153,7 +159,7 @@ try {
         --nologo
     if ($LASTEXITCODE -ne 0) { throw "主程序 publish 失败（exit $LASTEXITCODE）" }
 
-    Write-Host "==> 发布外层启动器 => HoYoShadeHub.exe" -ForegroundColor Cyan
+    Write-Host "==> 发布外层启动器 => F6Launcher.exe" -ForegroundColor Cyan
     & $dotnet publish src/HoYoShadeHub.PortableLauncher `
         -c $Configuration `
         -r "win-$Architecture" `
@@ -167,9 +173,15 @@ try {
         --nologo
     if ($LASTEXITCODE -ne 0) { throw "启动器 publish 失败（exit $LASTEXITCODE）" }
 
-    Move-Item (Join-Path $staleLauncher "HoYoShadeHub.exe") (Join-Path $outDir "HoYoShadeHub.exe") -Force
+    Move-Item (Join-Path $staleLauncher "HoYoShadeHub.exe") (Join-Path $outDir "F6Launcher.exe") -Force
+    # New distributions have one root executable. Legacy names remain a read-only runtime fallback.
+    $legacyLauncher = Join-Path $outDir 'HoYoShadeHub.exe'
+    if (Test-Path -LiteralPath $legacyLauncher) { throw "打包暂存含旧入口，请使用干净输出目录：$legacyLauncher" }
     Remove-PackageArtifact -LiteralPath $staleLauncher -AllowedRoot $outDir -Records $packageCleanup
 
+    # 更早的已安装更新器只接受这个内部文件名，无法靠新包中的代码修复旧进程。
+    # 复制的是带 F6 品牌且仍加载 F6Launcher.dll 的同一 apphost；外层仍只有 F6Launcher.exe。
+    Copy-Item -LiteralPath (Join-Path $appDir 'F6Launcher.exe') -Destination (Join-Path $appDir 'HoYoShadeHub.exe')
     Set-Content -Path (Join-Path $outDir "version.ini") `
         -Value "exe_path=app-$Version\HoYoShadeHub.exe" -Encoding UTF8
 
@@ -196,6 +208,9 @@ try {
             Remove-PackageArtifact -LiteralPath $_.FullName -AllowedRoot $outDir -Records $packageCleanup
         }
 
+    Copy-DistributionLicenses -RepoRoot $repoRoot -Destinations @($outDir, $appDir)
+    Assert-ForkDistribution -RepoRoot $repoRoot -Output $outDir -Version $Version
+
     if ($SkipZip) {
         Write-Host "基础发布完成（Full 流程跳过普通便携 ZIP）：$outDir" -ForegroundColor Green
         return
@@ -203,7 +218,7 @@ try {
 
     $zipDir = Join-Path $repoRoot "build/release"
     New-Item -ItemType Directory -Force -Path $zipDir | Out-Null
-    $zip = Join-Path $zipDir "HoYoShadeHub_Portable_${Version}_$Architecture.zip"
+    $zip = Join-Path $zipDir "F6Launcher_Portable_${Version}_$Architecture.zip"
     if (Test-Path $zip) { Remove-Item $zip -Force }
 
     Write-Host "==> 打包 zip => $zip" -ForegroundColor Cyan
@@ -254,9 +269,10 @@ try {
             $entryCount++
         }
         if ($entryCount -ne @(Get-ChildItem -LiteralPath $outDir -Recurse -File -Force).Count) { throw 'ZIP 条目数与源目录不一致。' }
-        foreach ($required in @('HoYoShadeHub.exe', 'version.ini', "app-$Version/HoYoShadeHub.exe", "app-$Version/HoYoShadeHub.dll")) {
+        foreach ($required in @('F6Launcher.exe', 'version.ini', "app-$Version/F6Launcher.exe", "app-$Version/HoYoShadeHub.exe", "app-$Version/F6Launcher.dll")) {
             if ($required -notin $check.Entries.FullName) { throw "普通包缺少必要条目：$required" }
         }
+        if ('HoYoShadeHub.exe' -in $check.Entries.FullName) { throw '普通包不应包含旧版根入口 HoYoShadeHub.exe。' }
         if (@($check.Entries | Where-Object { $_.FullName -like 'HoYoShade/*' }).Count) { throw '普通包不应包含 HoYoShade 框架。' }
         $check.Dispose()
         Write-Host "    校验通过，条目数：$entryCount" -ForegroundColor DarkGray
@@ -281,5 +297,8 @@ finally {
             $packageCleanup | ConvertTo-Json -Depth 5 -AsArray | Set-Content -LiteralPath (Join-Path $repoRoot 'build\package-storage-cleanup.json') -Encoding utf8
         }
     }
-    finally { Pop-Location }
+    finally {
+        $env:HYSHADE_DOTNET = $previousDotNet
+        Pop-Location
+    }
 }

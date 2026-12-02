@@ -1,4 +1,4 @@
-﻿using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.ComponentModel;
 using HoYoShadeHub.Core;
 using HoYoShadeHub.Core.HoYoPlay;
 using HoYoShadeHub.Extensions.Dlls;
@@ -53,13 +53,15 @@ namespace HoYoShadeHub.Features.Plugins;
 /// </summary>
 public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
 {
+    private const string RetiredOptiScalerSourceId = "wilsjo2";
+
     private readonly ILogger<GlobalPluginPage> _logger = AppConfig.GetLogger<GlobalPluginPage>();
 
     /// <summary>模块卡片要显示「当前游戏版本」时读本地游戏目录用（和设置页同一套读法）</summary>
-    private readonly GameLauncherService _gameLauncherService = AppConfig.GetService<GameLauncherService>();
+    private GameLauncherService GameLauncher => AppConfig.GetService<GameLauncherService>();
 
     /// <summary>用户给插件 / 模块 / OptiScaler 构建起的显示名与版本号（只改显示，不动磁盘）</summary>
-    private readonly CatalogNameStore _names = CatalogNameStore.Load();
+    private CatalogNameStore _names = null!;
 
     private ExtensionManagerService? _manager;
 
@@ -80,6 +82,7 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
     /// 其它插件的「有新版本」就全没了。
     /// </summary>
     private readonly Dictionary<string, string> _updateTags = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Task<List<ExtensionVersion>>> _versionRequests = new(StringComparer.Ordinal);
 
     /// <summary>这次会话已经弹过「版本更新引导」了没有（别每次刷新都弹）</summary>
     private static bool _migrationPrompted;
@@ -98,6 +101,19 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
 
     /// <summary>OptiScaler 来源的重叠层（打开页面时读一次，RefreshOptiScaler 复用）</summary>
     private List<OptiScalerSource>? _optiScalerOverlay;
+    private CancellationTokenSource? _pageLifetime;
+    private Task? _pageLoadTask;
+    private static Task? _automaticRouteTask;
+    private bool _catalogRefreshPending;
+    private CancellationTokenSource? _refreshCancellation;
+    private Task? _localRefreshTask;
+    private bool _isRefreshing;
+    private bool _optiScalerLoaded;
+    private bool _modulesLoaded;
+    private Task? _optiScalerLoadTask;
+    private Task? _moduleLoadTask;
+    private CancellationTokenSource? _optiScalerLoadCancellation;
+    private CancellationTokenSource? _moduleLoadCancellation;
 
     public GlobalPluginPage()
     {
@@ -112,7 +128,7 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
         }
 
         // 列表错峰入场（500ms + 45ms 一档，和顶部游戏栏同一套；只在每次进页面时播一次）
-        Loaded += (_, _) => DispatcherQueue.TryEnqueue(() => MotionAnimations.PlayListEntrance(InstalledPluginList));
+        // 首屏卡片逐批发布，不在 Loaded 再遍历全部容器启动动画。
 
         // 换视图是「整屏推走」：旧屏要滑到左边看不见、新屏从右边看不见处滑进来，
         // 所以三屏共用的这块内容区必须裁剪，否则滑到一半的内容会画到左边的导航栏上
@@ -193,33 +209,64 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
         _dropWindowHandle = XamlRoot.GetWindowHandle();
         ShellFileDrop.Register(_dropWindowHandle, this);
 
-        InstalledPluginList.ItemsSource = InstalledItems;
-        OrphanAddonFileList.ItemsSource = OrphanAddonFiles;
-        PluginList.ItemsSource = VisibleItems;
-        OptiScalerBuildList.ItemsSource = OptiScalerBuilds;
-        OptiScalerSourceList.ItemsSource = OptiScalerSources;
-        ModuleList.ItemsSource = CurrentModules;
-        ModuleDownloadList.ItemsSource = AvailableModules;
+        // ItemsSource 已在 XAML x:Bind，重复赋值会重建全部模板。
+        if (_isWorking && HasPageOperation) return;
+        _pageLifetime?.Cancel();
+        _pageLifetime?.Dispose();
+        _pageLifetime = new CancellationTokenSource();
+        // Loaded 只调度；磁盘、模块注册、测速均不在导航调用栈执行。
+        _pageLoadTask = LoadPageAsync(_pageLoadTask, _pageLifetime.Token);
+    }
 
-
-        // 下载服务器：用户选了「自动选择」就真去测速挑最快的（异步，不挡页面渲染）。
-        // 手动选了具体服务器的话 Apply() 直接生效，不用测。
-        if (AppConfig.HoYoShadeFrameworkDownloadServer == -1)
+    private async Task LoadPageAsync(Task? previousLoad, CancellationToken cancellationToken)
+    {
+        try
         {
-            _ = ApplyAutoServerThenRefreshAsync();
+            await YieldToUiAsync(cancellationToken);
+            if (previousLoad is not null)
+            {
+                await previousLoad;
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            var localCatalog = await Task.Run(() =>
+            {
+                RemoteCatalogService.SeedFromBundle();
+                RemoteCatalogService.ApplyConditions();
+                RemoteCatalogService.ApplyDllFingerprints();
+                return (Names: CatalogNameStore.Load(),
+                    Sources: OptiScalerCatalog.LoadFile(RemoteCatalogService.OptiScalerCachePath));
+            }, cancellationToken).WaitAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            _names = localCatalog.Names;
+            _optiScalerOverlay = localCatalog.Sources;
+            await RefreshAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (AppConfig.HoYoShadeFrameworkDownloadServer == -1)
+            {
+                // 只合并进行中的测速；设置改变后仍让代理服务自己的缓存/失效规则生效。
+                if (_automaticRouteTask is null || _automaticRouteTask.IsCompleted)
+                    _automaticRouteTask = Task.Run(ApplyAutomaticRouteAsync);
+                await _automaticRouteTask.WaitAsync(cancellationToken);
+            }
+            else
+            {
+                await Task.Run(PluginDownloadProxy.Apply, cancellationToken).WaitAsync(cancellationToken);
+            }
+
+            await RefreshCatalogInBackgroundAsync(cancellationToken);
         }
-        else
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            PluginDownloadProxy.Apply();
-            _ = RefreshCatalogThenPageAsync();
+            // 离页取消等待；共享目录拉取继续为其它页面填缓存。
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Load global plugin page");
         }
     }
 
-    /// <summary>
-    /// 「自动选择」下载服务器：先测速挑最快的，再刷新目录 / 列表。
-    /// 测速失败不该让页面刷不出来，所以整体包了 try/catch。
-    /// </summary>
-    private async Task ApplyAutoServerThenRefreshAsync()
+    private async Task ApplyAutomaticRouteAsync()
     {
         try
         {
@@ -240,31 +287,38 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             _logger.LogWarning(ex, "Auto-select download server failed; falling back");
             PluginDownloadProxy.Apply();
         }
-
-        await RefreshCatalogThenPageAsync();
     }
-    /// <summary>进页面先看远端目录该不该更新（每天最多一次），再刷新列表。</summary>
-    private async Task RefreshCatalogThenPageAsync()
+    /// <summary>本地列表已经可用后刷新远端，只在内容更新时重读列表。</summary>
+    private async Task RefreshCatalogInBackgroundAsync(CancellationToken cancellationToken)
     {
         try
         {
-            RemoteCatalogResult result = await RemoteCatalogService.RefreshIfDueAsync();
-            if (result.Fetched)
+            RemoteCatalogResult result = await Task.Run(() => RemoteCatalogService.RefreshIfDueAsync(cancellationToken),
+                cancellationToken).WaitAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!result.Fetched)
             {
-                _logger.LogInformation("Remote catalog: {Message}", result.Message);
+                return;
             }
+
+            _logger.LogInformation("Remote catalog: {Message}", result.Message);
+            var overlay = await Task.Run(() => OptiScalerCatalog.LoadFile(RemoteCatalogService.OptiScalerCachePath),
+                cancellationToken).WaitAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            _optiScalerOverlay = overlay;
+            if (_isWorking)
+            {
+                // 安装/删除过程中不能重建正在操作的卡片，也不能把这次更新丢掉。
+                _catalogRefreshPending = true;
+                return;
+            }
+            await RefreshAsync(cancellationToken);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Refresh remote catalog");
         }
-
-        // 云端目录：模块（catalog/modules.json）和 OptiScaler（catalog/optiscaler.json）。
-        // 插件那边有它自己的 ExtraCatalogFiles 机制，这里不动。
-        ModuleCatalogFile.Apply(RemoteCatalogService.ModulesCachePath);
-        _optiScalerOverlay = OptiScalerCatalog.LoadFile(RemoteCatalogService.OptiScalerCachePath);
-
-        await RefreshAsync();
     }
 
     /// <summary>
@@ -417,17 +471,14 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
 
     protected override void OnUnloaded()
     {
+        if (!HasPageOperation) _pageLifetime?.Cancel();
         ShellFileDrop.Unregister(_dropWindowHandle, this);
         _dropWindowHandle = 0;
 
-        Items.Clear();
-        InstalledItems.Clear();
-        VisibleItems.Clear();
-        OrphanAddonFiles.Clear();
-        OptiScalerBuilds.Clear();
-        OptiScalerSources.Clear();
-        CurrentModules.Clear();
-        AvailableModules.Clear();
+        _refreshCancellation?.Cancel();
+        _optiScalerLoadCancellation?.Cancel();
+        _moduleLoadCancellation?.Cancel();
+        // 保留本页快照，返回时立即可见。取消令牌阻止离页结果覆盖新页面。
     }
 
     #region 刷新
@@ -458,27 +509,30 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
         }
 
         _updatesChecked = true;
+        ExtensionManagerService manager = _manager;
 
-        foreach (PluginItemViewModel item in Items.Where(i => i.Installed is not null).ToList())
+        foreach (LocalPluginRow row in _pluginRows.Where(r => r.Status.Installed is not null).ToList())
         {
             try
             {
-                string? tag = await _manager.CheckUpdateAsync(item.Manifest, default, force);
+                string? tag = await Task.Run(() => manager.CheckUpdateAsync(row.Status.Manifest, default, force));
+                LocalPluginRow? latest = _pluginRows.FirstOrDefault(r =>
+                    string.Equals(r.Status.Manifest.Id, row.Status.Manifest.Id, StringComparison.OrdinalIgnoreCase));
+                if (latest is null || !string.Equals(latest.Status.Installed?.ResolvedTag,
+                        row.Status.Installed?.ResolvedTag, StringComparison.OrdinalIgnoreCase)) continue;
+                SyncUpdateTagCache(row.Status.Manifest.Id, tag);
+                PluginItemViewModel? current = Items.FirstOrDefault(i =>
+                    string.Equals(i.Manifest.Id, row.Status.Manifest.Id, StringComparison.OrdinalIgnoreCase));
+                if (current is not null && string.Equals(current.Installed?.ResolvedTag,
+                        row.Status.Installed?.ResolvedTag, StringComparison.OrdinalIgnoreCase)) current.UpdateTag = tag;
                 if (!string.IsNullOrWhiteSpace(tag))
                 {
-                    item.UpdateTag = tag;
-                    _updateTags[item.Manifest.Id] = tag;
-                    _logger.LogInformation("Update available for {Id}: {Tag}", item.Manifest.Id, tag);
-                }
-                else
-                {
-                    // 查过没有新版本（典型：刚装完最新版）—— 缓存里的旧徽标一并撤掉
-                    _updateTags.Remove(item.Manifest.Id);
+                    _logger.LogInformation("Update available for {Id}: {Tag}", row.Status.Manifest.Id, tag);
                 }
             }
             catch (Exception ex)
             {
-                _logger.LogDebug(ex, "Check update for {Id}", item.Manifest.Id);
+                _logger.LogDebug(ex, "Check update for {Id}", row.Status.Manifest.Id);
             }
         }
     }
@@ -496,27 +550,76 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
         }
     }
 
-    private async Task RefreshAsync()
+    private Task RefreshAsync(CancellationToken cancellationToken = default)
     {
         if (_isWorking)
         {
-            return;
+            _catalogRefreshPending = true;
+            return Task.CompletedTask;
         }
 
-        _isWorking = true;
+        if (_isRefreshing) return _localRefreshTask ?? Task.CompletedTask;
+        if (!cancellationToken.CanBeCanceled) cancellationToken = _pageLifetime?.Token ?? default;
+        _refreshCancellation?.Dispose();
+        _refreshCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _isRefreshing = true;
+        return _localRefreshTask = RefreshLocalDataAsync(_refreshCancellation.Token);
+    }
 
+    private async Task RefreshLocalDataAsync(CancellationToken cancellationToken)
+    {
         try
         {
-            await ReloadPluginDataAsync();
+            await ReloadPluginDataAsync(cancellationToken, reconcileAfterOperation: false);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
         finally
         {
-            _isWorking = false;
+            _isRefreshing = false;
+            SetCatalogLoading(false);
+            DispatcherQueue.TryEnqueue(RefreshPendingCatalog);
         }
     }
 
-    /// <summary>「正在读取插件目录…」这句用来区分「刷新自己的文案」和调用方设置的文案。</summary>
-    private const string LoadingStatusText = "正在读取插件目录…";
+    private void CancelPassiveLoads()
+    {
+        _refreshCancellation?.Cancel();
+        _optiScalerLoadCancellation?.Cancel();
+        _moduleLoadCancellation?.Cancel();
+        _optiScalerLoaded = false;
+        _modulesLoaded = false;
+        _lastPluginSnapshot = null;
+        foreach (object key in _collectionVersions.Keys.ToArray()) _collectionVersions[key]++;
+    }
+
+    private void RefreshPendingCatalog()
+    {
+        if (_catalogRefreshPending && !_isWorking && !_isRefreshing && IsLoaded
+            && _pageLifetime is { IsCancellationRequested: false })
+        {
+            _catalogRefreshPending = false;
+            _ = RefreshAsync(_pageLifetime.Token);
+        }
+    }
+
+    /// <summary>只占底部一行，不持有安装锁，也不覆盖下载/错误文案。</summary>
+    private void SetCatalogLoading(bool loading)
+    {
+        ProgressRing_Catalog.IsActive = loading;
+        Panel_CatalogStatus.Visibility = loading ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private async Task YieldToUiAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var registration = cancellationToken.Register(() => completion.TrySetCanceled(cancellationToken));
+        if (!DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,
+                () => completion.TrySetResult(true)))
+            throw new OperationCanceledException("页面调度队列已关闭。", cancellationToken);
+        await completion.Task;
+        cancellationToken.ThrowIfCancellationRequested();
+    }
 
     /// <summary>
     /// 刷新末尾顺手清一次「指向已不存在插件文件」的 ini 条目（原来工具栏按钮的活）。
@@ -552,13 +655,94 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
     }
 
     /// <summary>重读插件数据（不带 _isWorking 锁，供已在 RunAsync 内的流程装完调用）。</summary>
-    private async Task ReloadPluginDataAsync()
+    private sealed record LocalPluginRow(ExtensionStatus Status, List<string> Files, string? Version,
+        bool DiskOnly, AddonDllStatus DllStatus, List<StoredAddonVersion> ArchivedVersions);
+
+    // 只缓存数据，不跨页面保存带事件回调的 VM。新页面先显示上次核对的卡片，再后台校正。
+    private sealed record PluginSnapshot(string Scope, List<LocalPluginRow> Rows, HashSet<string> EnabledFiles);
+    private static PluginSnapshot? _lastPluginSnapshot;
+    // 业务逻辑使用完整快照；Items/可见集合会逐张发布，不能当作完整目录。
+    private List<LocalPluginRow> _pluginRows = [];
+
+    private async Task PublishPluginRowsAsync(List<LocalPluginRow> rows, HashSet<string> enabledFiles,
+        CancellationToken cancellationToken)
     {
-        TextBlock_Status.Text = LoadingStatusText;
+        _pluginRows = rows;
+        var ids = rows.Select(r => r.Status.Manifest.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        for (int i = Items.Count - 1; i >= 0; i--)
+            if (!ids.Contains(Items[i].Manifest.Id)) Items.RemoveAt(i);
+
+        foreach (LocalPluginRow row in rows)
+        {
+            await YieldToUiAsync(cancellationToken);
+            PluginItemViewModel? old = Items.FirstOrDefault(i =>
+                string.Equals(i.Manifest.Id, row.Status.Manifest.Id, StringComparison.OrdinalIgnoreCase));
+            var item = new PluginItemViewModel(row.Status, row.Files, row.Version, row.DiskOnly,
+                row.DllStatus, OnGlobalToggleRequested,
+                inUseForGame: row.Files.Any(f => enabledFiles.Contains(Path.GetFileName(f))))
+            {
+                IsExpanded = old?.IsExpanded ?? false,
+            };
+            ApplySavedNames(item);
+            ApplyInstalledVersions(item, row.ArchivedVersions);
+            if (_updateTags.TryGetValue(item.Manifest.Id, out string? update)) item.UpdateTag = update;
+            if (old is null) Items.Add(item);
+            else Items[Items.IndexOf(old)] = item;
+            // 每轮只增加/替换一张卡片；不 Clear 全列表、不重建另两个隐藏标签。
+            if (_tab == "plugins") UpdatePluginLists();
+        }
+    }
+
+    private static Task<List<LocalPluginRow>> ReadLocalPluginRowsAsync(
+        ExtensionManagerService manager, CancellationToken cancellationToken)
+        => Task.Run(async () =>
+        {
+            List<ExtensionStatus> statuses = await manager.GetStatusAsync(cancellationToken);
+            List<ExtensionStatus> plugins = [.. statuses.Where(s => IsPluginExtension(s.Manifest))];
+            string addonsPath = manager.Host.AddonsPath;
+            List<AddonFileInfo> diskFiles = AddonFileInfo.ScanDirectory(addonsPath);
+            var claimed = ExtensionAddonMatcher.Match(plugins.Select(s => s.Manifest), diskFiles);
+            string[] names = Directory.Exists(addonsPath)
+                ? Directory.GetFiles(addonsPath).Select(f => Path.GetFileName(f)!).ToArray() : [];
+            var result = new List<LocalPluginRow>();
+            foreach (ExtensionStatus status in plugins)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                List<string> files = ResolveAddonFiles(status, manager.Host);
+                int ledgerCount = files.Count;
+                if (claimed.TryGetValue(status.Manifest.Id, out var owned))
+                {
+                    foreach (AddonFileInfo info in owned)
+                    {
+                        string full = Path.Combine(addonsPath, info.FileName);
+                        if (!files.Contains(full, StringComparer.OrdinalIgnoreCase)) files.Add(full);
+                    }
+                }
+                result.Add(new LocalPluginRow(status, files, ResolveInstalledVersion(files),
+                    !status.IsInstalled && files.Count > ledgerCount,
+                    AddonDllChecker.CheckFiles(names, status.Manifest.Tags),
+                    manager.VersionStore?.ListVersions(status.Manifest.Id) ?? []));
+            }
+            return result;
+        }, cancellationToken);
+
+    private async Task ReloadPluginDataAsync(CancellationToken cancellationToken = default,
+        bool reconcileAfterOperation = true)
+    {
+        if (!cancellationToken.CanBeCanceled) cancellationToken = _pageLifetime?.Token ?? default;
+        cancellationToken.ThrowIfCancellationRequested();
+        SetCatalogLoading(true);
+        var elapsed = Stopwatch.StartNew();
 
         try
         {
-            _manager = PluginHostLocator.ResolveManager(out string reason);
+            var resolved = await Task.Run(() =>
+            {
+                ExtensionManagerService? locatedManager = PluginHostLocator.ResolveManager(out string reason);
+                return (Manager: locatedManager, Reason: reason);
+            }, cancellationToken).WaitAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            _manager = resolved.Manager;
 
             if (_manager is null)
             {
@@ -569,76 +753,72 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
                 _allModules = [];
                 _allModuleDownloads = [];
                 TextBlock_TargetPath.Text = "未找到 HoYoShade 目录";
-                ShowInfo("没有可管理的 HoYoShade 目录", reason, InfoBarSeverity.Warning);
+                ShowInfo("没有可管理的 HoYoShade 目录", resolved.Reason, InfoBarSeverity.Warning);
                 // 原因写进日志：首进页面解析失败 vs 目录真不存在，看日志就能区分，
                 // 不用再让用户复述弹窗内容（之前完整包首进页面解析瞬败，日志里一点痕迹没有）。
-                _logger.LogWarning("Plugin host resolve failed: {Reason}", reason);
-                TextBlock_Status.Text = string.Empty;
+                _logger.LogWarning("Plugin host resolve failed: {Reason}", resolved.Reason);
                 ApplyFilter();
                 return;
             }
 
             TextBlock_TargetPath.Text = _manager.Host.RootPath;
+            ExtensionManagerService manager = _manager;
+            string scope = AppConfig.UserDataFolder + "|" + AppConfig.CacheRoot + "|"
+                + manager.Host.RootPath + "|" + CurrentGameId?.Id;
 
-            var statuses = await _manager.GetStatusAsync();
-            List<ExtensionStatus> plugins = [.. statuses.Where(s => IsPluginExtension(s.Manifest))];
-
-            // 盘上的 addon 文件：账本只记 Hub 自己装的，用户自己放进去的要靠 addonPatterns 认领
-            string addonsPath = _manager.Host.AddonsPath;
-            List<AddonFileInfo> diskFiles = AddonFileInfo.ScanDirectory(addonsPath);
-            Dictionary<string, List<AddonFileInfo>> claimed =
-                ExtensionAddonMatcher.Match(plugins.Select(s => s.Manifest), diskFiles);
-
-            // 需求5a：这个游戏**实际启用**的插件文件（写在各游戏 ReShade.ini 的 DisabledAddons 里）
-            HashSet<string> enabledForGame = BuildEnabledAddonFileSet();
-
-            Items.Clear();
-            foreach (ExtensionStatus status in plugins)
+            // 首屏只依赖小型目录/账本 JSON，绝不等待 PE、归档或模块扫描。
+            if (Items.Count == 0)
             {
-                List<string> addonFiles = ResolveAddonFiles(status);
-                int ledgerCount = addonFiles.Count;
-
-                if (claimed.TryGetValue(status.Manifest.Id, out List<AddonFileInfo>? owned))
+                if (_lastPluginSnapshot is { } snapshot && snapshot.Scope == scope)
                 {
-                    foreach (AddonFileInfo info in owned)
-                    {
-                        string full = Path.Combine(addonsPath, info.FileName);
-                        if (!addonFiles.Contains(full, StringComparer.OrdinalIgnoreCase))
-                        {
-                            addonFiles.Add(full);
-                        }
-                    }
+                    await PublishPluginRowsAsync(snapshot.Rows, snapshot.EnabledFiles, cancellationToken);
                 }
-
-                var pluginVm = new PluginItemViewModel(
-                    status,
-                    addonFiles,
-                    ResolveInstalledVersion(addonFiles),
-                    foundOnDiskOnly: !status.IsInstalled && addonFiles.Count > ledgerCount,
-                    AddonDllChecker.Check(addonsPath, status.Manifest.Tags),
-                    OnGlobalToggleRequested,
-                    inUseForGame: addonFiles.Any(f => enabledForGame.Contains(Path.GetFileName(f))));
-
-                ApplySavedNames(pluginVm);
-                ApplyInstalledVersions(pluginVm);
-                Items.Add(pluginVm);
+                else
+                {
+                    List<ExtensionStatus> statuses = await Task.Run(() => manager.GetStatusAsync(cancellationToken),
+                        cancellationToken).WaitAsync(cancellationToken);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    List<LocalPluginRow> quickRows = [.. statuses.Where(s => IsPluginExtension(s.Manifest))
+                        .Select(s => new LocalPluginRow(s, [], s.Installed?.ResolvedTag,
+                            false, AddonDllStatus.Ok, []))];
+                    // 未扫描的文件不猜测后缀/开关状态；下载/展开等无需等待全库核验。
+                    await PublishPluginRowsAsync(quickRows, new(StringComparer.OrdinalIgnoreCase), cancellationToken);
+                }
+                _logger.LogInformation("Global plugin cached cards visible: {Count}, elapsed={Elapsed}ms",
+                    Items.Count, elapsed.ElapsedMilliseconds);
             }
 
-            RefreshAddonFiles();
-            RefreshOptiScaler();
-            RefreshModules();
+            await YieldToUiAsync(cancellationToken);
+            List<LocalPluginRow> plugins = await ReadLocalPluginRowsAsync(manager, cancellationToken)
+                .WaitAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
 
-            // 共享 Addons 目录可能刚被装 / 删 / 改名动过 —— 把每个游戏选过版本的插件包重拼一遍
-            try
+            HashSet<string> enabledForGame = await Task.Run(BuildEnabledAddonFileSet, cancellationToken)
+                .WaitAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            await PublishPluginRowsAsync(plugins, enabledForGame, cancellationToken);
+            _lastPluginSnapshot = new(scope, plugins, enabledForGame);
+            // 插件卡片先可见；额外的整文件名称解析和目录大小扫描不能堵住首次绘制。
+            string addonsDirectory = manager.Host.AddonsPath;
+            var addons = await Task.Run(() => ReadAddonFiles(addonsDirectory), cancellationToken)
+                .WaitAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            _allAddonFiles = addons;
+            foreach (var addon in _allAddonFiles) ApplySavedNames(addon);
+            ApplyFilter();
+            _optiScalerLoaded = false;
+            _modulesLoaded = false;
+            _ = EnsureSelectedTabAsync();
+
+            // 导航/目录刷新是只读；只有安装/删除后的重载才补同步/清理，不在每次进页改游戏配置。
+            if (reconcileAfterOperation)
             {
                 QueueAddonPackSync();
             }
-            catch (Exception ex)
-            {
-                _logger.LogDebug(ex, "Sync per-game addon packs");
-            }
 
-            ShadeHostDiagnostics diagnostics = _manager.Diagnose();
+            ShadeHostDiagnostics diagnostics = await Task.Run(manager.Diagnose, cancellationToken)
+                .WaitAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             if (!diagnostics.ShadeDllExists)
             {
                 ShowInfo("这个目录看起来不是 HoYoShade",
@@ -660,8 +840,11 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
 
             // 刷新末尾顺手清一次失效条目（原来工具栏「清理失效条目」按钮的活）。
             // 结果**追加**在刷新文案后面（「；」拼），不覆盖刷新自己的文案；失败也不影响刷新。
-            string cleanNote = CleanStaleAddonReferences();
-            if (string.IsNullOrWhiteSpace(TextBlock_Status.Text) || TextBlock_Status.Text == LoadingStatusText)
+            string cleanNote = reconcileAfterOperation
+                ? await Task.Run(CleanStaleAddonReferences, cancellationToken).WaitAsync(cancellationToken)
+                : string.Empty;
+            cancellationToken.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(TextBlock_Status.Text))
             {
                 TextBlock_Status.Text = $"已读取：{Items.Count} 个插件扩展、{_allAddonFiles.Count} 个插件文件。";
             }
@@ -671,22 +854,28 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             }
 
             _logger.LogInformation("Global plugin page: {Extensions} plugin extensions, {Addons} addon files, shade host = {Host}",
-                Items.Count, _allAddonFiles.Count, _manager.Host.RootPath);
+                Items.Count, _allAddonFiles.Count, manager.Host.RootPath);
+            _logger.LogInformation("Global plugin local snapshot completed: elapsed={Elapsed}ms", elapsed.ElapsedMilliseconds);
 
             // 后台查一遍更新（每进一次页面查一次），有新的就在卡片上挂徽标
             _ = CheckUpdatesAsync();
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Refresh plugins");
             TextBlock_Status.Text = "刷新失败：" + ex.Message;
+        }
+        finally
+        {
+            SetCatalogLoading(false);
         }
     }
 
     /// <summary>
     /// 需求4：把版本归档里这个扩展装过的版本铺进卡片上方的「已安装版本」列表。
     /// </summary>
-    private void ApplyInstalledVersions(PluginItemViewModel item)
+    private void ApplyInstalledVersions(PluginItemViewModel item, List<StoredAddonVersion>? archivedVersions = null)
     {
         try
         {
@@ -707,7 +896,7 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
                 }
             }
 
-            foreach (StoredAddonVersion version in store.ListVersions(item.Manifest.Id))
+            foreach (StoredAddonVersion version in archivedVersions ?? store.ListVersions(item.Manifest.Id))
             {
                 item.ArchivedTags.Add(version.Tag);
 
@@ -783,9 +972,9 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
     }
 
     /// <summary>这个扩展装过的 addon 文件（绝对路径，且现在还在盘上）</summary>
-    private List<string> ResolveAddonFiles(ExtensionStatus status)
+    private static List<string> ResolveAddonFiles(ExtensionStatus status, ShadeHost host)
     {
-        if (_manager is null || status.Installed is null)
+        if (status.Installed is null)
         {
             return [];
         }
@@ -801,7 +990,7 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
 
             try
             {
-                string absolute = _manager.Host.ResolveRelative(relative);
+                string absolute = host.ResolveRelative(relative);
 
                 if (File.Exists(absolute))
                 {
@@ -853,6 +1042,8 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
     /// </summary>
     private void OnGlobalToggleRequested(PluginItemViewModel item, bool enabled)
     {
+        if (_isWorking) { item.RevertGlobalEnabled(); return; }
+        CancelPassiveLoads();
         int ok = 0;
         string? error = null;
 
@@ -909,23 +1100,27 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
     }
 
     /// <summary>
-    /// 只认「会往插件目录里装 addon」的扩展包。
-    /// 滤镜 / 预设那种（比如官方预设合集）先不进这个页面 —— 用户明确要求「只管理插件」。
+    /// 只列会装插件的扩展包。旧目录缓存中的 NR 运行时条目由 DLL 配置页接管。
     /// </summary>
     private static bool IsPluginExtension(ExtensionManifest manifest) =>
-        manifest.Rules.Any(rule =>
+        !string.Equals(manifest.Id, "dlssnr.lecram", StringComparison.OrdinalIgnoreCase)
+        && manifest.Rules.Any(rule =>
             (rule.To ?? string.Empty).Replace('\\', '/').Contains("Addons", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>重建「当前」的插件文件列表（哪些文件已经归到扩展卡片下面，由 ApplyFilter 再算）</summary>
     private void RefreshAddonFiles()
     {
-        _allAddonFiles = [];
+        _allAddonFiles = ReadAddonFiles(_manager?.Host.AddonsPath);
+        foreach (var addon in _allAddonFiles) ApplySavedNames(addon);
+        ApplyFilter();
+    }
 
-        string? directory = _manager?.Host.AddonsPath;
+    private List<AddonFileItemViewModel> ReadAddonFiles(string? directory)
+    {
+        var result = new List<AddonFileItemViewModel>();
         if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
         {
-            ApplyFilter();
-            return;
+            return result;
         }
 
         var cache = AddonNameCache.Load(PluginHostLocator.AddonNameCachePath ?? string.Empty);
@@ -942,11 +1137,10 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             // 这个文件属于哪个插件族 → 要不要 DLSS5 那套 dll
             AddonDllStatus dllStatus = AddonDllChecker.CheckFiles(allNames, GameCatalog.TagsOfAddonFile(info.FileName));
             var addonVm = new AddonFileItemViewModel(info, directory, cache, candidates, dllStatus, OnAddonFileToggleRequested);
-            ApplySavedNames(addonVm);
-            _allAddonFiles.Add(addonVm);
+            result.Add(addonVm);
         }
 
-        ApplyFilter();
+        return result;
     }
 
     /// <summary>
@@ -1009,6 +1203,8 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
     /// <summary>「插件文件」那一截的开关：改这一个文件的后缀</summary>
     private void OnAddonFileToggleRequested(AddonFileItemViewModel item, bool enabled)
     {
+        if (_isWorking) { item.Revert(); return; }
+        CancelPassiveLoads();
         AddonToggleResult result = AddonFileSwitcher.SetEnabled(item.FullPath, enabled);
 
         if (!result.Ok)
@@ -1039,7 +1235,7 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
     private void SelectorBar_View_SelectionChanged(SelectorBar sender, SelectorBarSelectionChangedEventArgs args)
     {
         // 事件可能在 InitializeComponent 解析到一半就触发，这时后面的控件还是 null
-        if (Grid_Plugins is null || Grid_OptiScaler is null || Grid_Modules is null)
+        if (Grid_ViewContent is null)
         {
             return;
         }
@@ -1053,29 +1249,18 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
     }
 
     /// <summary>
-    /// 切视图的公共收口：把这一页的本地数据重读一遍（都是读本地目录，不打网络）、重算过滤 / 可见性，
+    /// 切视图的公共收口：复用本次加载/安装后更新的本地快照，重算过滤 / 可见性，
     /// 最后让新露出来的那一屏「滑进来」、旧的那一屏「滑出去」（整屏平移、缓出，见 MotionAnimations.PlayViewSlide）。
     /// </summary>
     private void SwitchView(string tag)
     {
+        EnsureViewCreated(tag);
         string previous = _tab;
         _tab = tag;
 
-        // 切到哪一页就把哪一页的本地数据重读一遍（都是读本地目录，不打网络）
-        if (tag == "optiscaler")
-        {
-            RefreshOptiScaler();
-        }
-        else if (tag == "modules")
-        {
-            RefreshModules();
-        }
-        else
-        {
-            RefreshAddonFiles();
-        }
-
+        // 切标签不能重新读 DLL/递归统计整库；外部文件变化用刷新按钮重读。
         ApplyFilter();
+        _ = EnsureSelectedTabAsync();
 
         // 必须等 ApplyFilter 把 Visibility 落定之后再播，否则动的是个还看不见的元素。
         UIElement? shown = ViewElement(tag);
@@ -1083,12 +1268,6 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
         if (shown is null)
         {
             return;
-        }
-
-        // 那个「当前游戏版本」要读本地游戏目录，异步取回来再回填模块卡片
-        if (tag == "modules")
-        {
-            _ = RefreshModuleGameVersionAsync();
         }
 
         UIElement? hidden = ViewElement(previous);
@@ -1119,6 +1298,12 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
         "modules" => Grid_Modules,
         _ => Grid_Plugins,
     };
+
+    private void EnsureViewCreated(string tag)
+    {
+        if (tag == "optiscaler" && Grid_OptiScaler is null) FindName(nameof(Grid_OptiScaler));
+        if (tag == "modules" && Grid_Modules is null) FindName(nameof(Grid_Modules));
+    }
 
     /// <summary>标签的顺序号，只用来决定平移方向（往右点 → 内容往左推）。</summary>
     private static int ViewOrder(string tag) => tag switch
@@ -1177,22 +1362,82 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             return;
         }
 
-        UpdatePluginLists();
-        UpdateOptiScalerLists();
-        UpdateModuleLists();
         UpdateTabVisibility();
+        // 隐藏页不创建模板；搜索/单张卡片更新也不重绑另两屏。
+        switch (_tab)
+        {
+            case "optiscaler": UpdateOptiScalerLists(); break;
+            case "modules": UpdateModuleLists(); break;
+            default: UpdatePluginLists(); break;
+        }
+    }
+
+    /// <summary>按引用增量更新，重复 ApplyFilter 不销毁未变化的卡片/焦点/下拉框。</summary>
+    private readonly Dictionary<object, int> _collectionVersions = new();
+
+    private void ReconcileCollection<T>(ObservableCollection<T> target, IEnumerable<T> source)
+    {
+        List<T> desired = [.. source];
+        int version = _collectionVersions.TryGetValue(target, out int current) ? current + 1 : 1;
+        _collectionVersions[target] = version;
+        if (target.SequenceEqual(desired)) return;
+        _ = ReconcileCollectionAsync(target, desired, version, _pageLifetime?.Token ?? default);
+    }
+
+    private async Task ReconcileCollectionAsync<T>(ObservableCollection<T> target, List<T> desired,
+        int version, CancellationToken cancellationToken)
+    {
+        try
+        {
+            for (int index = 0; index < desired.Count; index++)
+            {
+                T item = desired[index];
+                if (index < target.Count && ReferenceEquals(target[index], item)) continue;
+                await YieldToUiAsync(cancellationToken);
+                if (_collectionVersions[target] != version) return;
+                int existing = target.IndexOf(item);
+                if (existing >= 0) target.Move(existing, index);
+                else if (index < target.Count && !desired.Contains(target[index])) target[index] = item;
+                else target.Insert(index, item);
+                UpdateVisibleEmptyStates();
+            }
+            while (target.Count > desired.Count)
+            {
+                await YieldToUiAsync(cancellationToken);
+                if (_collectionVersions[target] != version) return;
+                target.RemoveAt(target.Count - 1);
+                UpdateVisibleEmptyStates();
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        catch (Exception ex) { _logger.LogError(ex, "Publish global catalog cards"); }
+    }
+
+    private void UpdateVisibleEmptyStates()
+    {
+        TextBlock_PluginsCurrentEmpty.Visibility = InstalledItems.Count == 0 && OrphanAddonFiles.Count == 0
+            ? Visibility.Visible : Visibility.Collapsed;
+        TextBlock_PluginsAvailableEmpty.Visibility = VisibleItems.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (TextBlock_OptiScalerCurrentEmpty is not null)
+            TextBlock_OptiScalerCurrentEmpty.Visibility = OptiScalerBuilds.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (TextBlock_OptiScalerAvailableEmpty is not null)
+            TextBlock_OptiScalerAvailableEmpty.Visibility = OptiScalerSources.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (TextBlock_ModulesCurrentEmpty is not null)
+            TextBlock_ModulesCurrentEmpty.Visibility = CurrentModules.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (TextBlock_ModulesAvailableEmpty is not null)
+            TextBlock_ModulesAvailableEmpty.Visibility = AvailableModules.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void UpdateTabVisibility()
     {
-        if (Grid_Plugins is null || Grid_OptiScaler is null || Grid_Modules is null)
+        if (Grid_Plugins is null)
         {
             return;
         }
 
         Grid_Plugins.Visibility = _tab == "plugins" ? Visibility.Visible : Visibility.Collapsed;
-        Grid_OptiScaler.Visibility = _tab == "optiscaler" ? Visibility.Visible : Visibility.Collapsed;
-        Grid_Modules.Visibility = _tab == "modules" ? Visibility.Visible : Visibility.Collapsed;
+        if (Grid_OptiScaler is not null) Grid_OptiScaler.Visibility = _tab == "optiscaler" ? Visibility.Visible : Visibility.Collapsed;
+        if (Grid_Modules is not null) Grid_Modules.Visibility = _tab == "modules" ? Visibility.Visible : Visibility.Collapsed;
     }
 
     /// <summary>插件页：已装 = 已装扩展（+ 没归属的插件文件），未装 = 可下载的扩展</summary>
@@ -1202,9 +1447,9 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
         // 统一按「启用名」比对：全局禁用时盘上文件名是 .addon64x，账本记的可能是老名字，
         // 两边都要归一化，否则禁用过的已下载插件会被当成孤儿再列一遍。
         HashSet<string> owned = new(StringComparer.OrdinalIgnoreCase);
-        foreach (PluginItemViewModel item in Items)
+        foreach (LocalPluginRow row in _pluginRows)
         {
-            foreach (string file in item.GlobalAddonFiles)
+            foreach (string file in row.Files)
             {
                 owned.Add(AddonFileSwitcher.EnabledNameOf(Path.GetFileName(file)));
             }
@@ -1212,35 +1457,17 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
 
         bool hasSearch = !string.IsNullOrWhiteSpace(_search);
 
-        InstalledItems.Clear();
-        foreach (PluginItemViewModel item in Items)
-        {
-            if (item.IsInstalled && MatchSearch(item.Name, item.Description, item.Manifest.Id))
-            {
-                InstalledItems.Add(item);
-            }
-        }
-
-        VisibleItems.Clear();
-        foreach (PluginItemViewModel item in Items)
-        {
-            if (!item.IsInstalled && MatchSearch(item.Name, item.Description, item.Manifest.Id))
-            {
-                VisibleItems.Add(item);
-            }
-        }
+        ReconcileCollection(InstalledItems, Items.Where(item => item.IsInstalled
+            && MatchSearch(item.Name, item.Description, item.Manifest.Id)));
+        ReconcileCollection(VisibleItems, Items.Where(item => !item.IsInstalled
+            && MatchSearch(item.Name, item.Description, item.Manifest.Id)));
 
         // 没被任何目录条目认领的本地插件文件：并进「已装」列表流（在扩展卡片后面）。
         // 每次重算前必须清空 —— 本方法会被搜索 keystroke / 开关切换 / 刷新反复调用，
         // 不清的话孤儿行每调一次翻倍（用户实测「加载了一堆重复的插件」）。
-        OrphanAddonFiles.Clear();
-        foreach (AddonFileItemViewModel file in _allAddonFiles)
-        {
-            if (!owned.Contains(AddonFileSwitcher.EnabledNameOf(file.FileName)) && MatchSearch(file.Name, file.FileName, file.Slug))
-            {
-                OrphanAddonFiles.Add(file);
-            }
-        }
+        ReconcileCollection(OrphanAddonFiles, _allAddonFiles.Where(file =>
+            !owned.Contains(AddonFileSwitcher.EnabledNameOf(file.FileName))
+            && MatchSearch(file.Name, file.FileName, file.Slug)));
 
         // 展开的卡片如果被搜索过滤掉了，收起来
         foreach (PluginItemViewModel item in Items)
@@ -1268,23 +1495,13 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
     {
         bool hasSearch = !string.IsNullOrWhiteSpace(_search);
 
-        OptiScalerBuilds.Clear();
-        foreach (OptiScalerBuildItemViewModel build in _allOptiScalerBuilds)
-        {
-            if (MatchSearch(build.Title, build.Build.Version, build.Build.SourceId, build.Build.AssetName))
-            {
-                OptiScalerBuilds.Add(build);
-            }
-        }
-
-        OptiScalerSources.Clear();
-        foreach (OptiScalerSourceItemViewModel source in _allOptiScalerSources)
-        {
-            if (MatchSearch(source.Name, source.Description, source.Repository, source.TagsText))
-            {
-                OptiScalerSources.Add(source);
-            }
-        }
+        ReconcileCollection(OptiScalerBuilds, _allOptiScalerBuilds.Where(build =>
+            !string.Equals(build.Build.SourceId, RetiredOptiScalerSourceId, StringComparison.OrdinalIgnoreCase)
+            && (MatchSearch(build.Title, build.Build.Version, build.Build.SourceId, build.Build.AssetName)
+                || build.InstalledVersionRows.Any(row => MatchSearch(row.Version, row.DisplayText)))));
+        ReconcileCollection(OptiScalerSources, _allOptiScalerSources.Where(source =>
+            !string.Equals(source.Source.Id, RetiredOptiScalerSourceId, StringComparison.OrdinalIgnoreCase)
+            && MatchSearch(source.Name, source.Description, source.Repository, source.TagsText)));
 
         TextBlock_OptiScalerCurrentEmpty.Text = hasSearch
             ? "没有符合搜索条件的 OptiScaler。"
@@ -1304,23 +1521,10 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
     {
         bool hasSearch = !string.IsNullOrWhiteSpace(_search);
 
-        CurrentModules.Clear();
-        foreach (ModuleItemViewModel module in _allModules)
-        {
-            if (MatchSearch(module.Name, module.Description, module.Key, module.DllPath, module.TagsText))
-            {
-                CurrentModules.Add(module);
-            }
-        }
-
-        AvailableModules.Clear();
-        foreach (ModuleDownloadItemViewModel module in _allModuleDownloads)
-        {
-            if (MatchSearch(module.Name, module.Description, module.Module.Id, module.TagsText))
-            {
-                AvailableModules.Add(module);
-            }
-        }
+        ReconcileCollection(CurrentModules, _allModules.Where(module =>
+            MatchSearch(module.Name, module.Description, module.Key, module.DllPath, module.TagsText)));
+        ReconcileCollection(AvailableModules, _allModuleDownloads.Where(module =>
+            MatchSearch(module.Name, module.Description, module.Module.Id, module.TagsText)));
 
         TextBlock_ModulesCurrentEmpty.Text = hasSearch
             ? "没有符合搜索条件的模块。"
@@ -1360,6 +1564,14 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             return;
         }
 
+        // 显示状态在后台检查；真正操作前必须等到内容核对完成，不能用占位状态决定还原。
+        bool wasLocalized;
+        try { wasLocalized = await row.EnsureLocalizeStateAsync(); }
+        catch (Exception ex)
+        {
+            await ShowMessageAsync("汉化状态检查失败", ex.Message);
+            return;
+        }
         if (row.LocalizeTargetFile is not { } target)
         {
             await ShowMessageAsync("汉化",
@@ -1367,8 +1579,6 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
                 + "先把插件装上（或重装一次），再点这个按钮。");
             return;
         }
-
-        bool wasLocalized = row.IsLocalized;
         string message = await RunWithProgressAsync(
             wasLocalized ? "正在还原" : "正在汉化",
             (progress, token) => wasLocalized
@@ -1667,45 +1877,93 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
 
     private void ToggleSwitch_OptiScalerBuildEnabled_Toggled(object sender, RoutedEventArgs e)
     {
-        if (sender is not ToggleSwitch { DataContext: OptiScalerBuildItemViewModel item } toggle)
+        if (sender is not ToggleSwitch { DataContext: InstalledOptiScalerVersionRow row } toggle)
         {
             return;
         }
 
-        AppConfig.SetOptiScalerBuildEnabled(item.Build.Id, toggle.IsOn);
+        if (AppConfig.IsOptiScalerBuildEnabled(row.BuildId) == toggle.IsOn) return;
+        AppConfig.SetOptiScalerBuildEnabled(row.BuildId, toggle.IsOn);
         TextBlock_Status.Text = toggle.IsOn
-            ? $"「{item.Title}」的全局开关：已打开。"
-            : $"「{item.Title}」的全局开关：已关闭。";
+            ? $"「{row.Owner.Title} · {row.Version}」的全局开关：已打开。"
+            : $"「{row.Owner.Title} · {row.Version}」的全局开关：已关闭。";
     }
 
     /// <summary>
     /// 扫一遍本地 OptiScaler 库 + 填上「可下载」的来源。
     /// 库目录：&lt;用户数据目录&gt;\OptiScaler（跟 HoYoShade 目录平级，不进插件目录）。
     /// </summary>
-    private void RefreshOptiScaler()
+    private Task EnsureSelectedTabAsync()
     {
-        // 刷新会重建整个列表，先记住哪些卡片是展开的，重建后还给它展开
-        HashSet<string> expandedBuilds = [.. _allOptiScalerBuilds.Where(b => b.IsExpanded).Select(b => b.Id)];
-        HashSet<string> expandedSources = [.. _allOptiScalerSources.Where(s => s.IsExpanded).Select(s => s.Source.Id)];
+        if (_names is null || _isWorking) return Task.CompletedTask;
+        return _tab switch
+        {
+            "optiscaler" => RefreshOptiScalerAsync(),
+            "modules" => RefreshModulesAsync(),
+            _ => Task.CompletedTask,
+        };
+    }
 
-        _allOptiScalerBuilds = [];
-        _allOptiScalerSources = [];
+    private Task RefreshOptiScaler() => RefreshOptiScalerAsync(force: true);
 
+    private Task RefreshOptiScalerAsync(bool force = false)
+    {
+        if (!force && _optiScalerLoaded) return Task.CompletedTask;
+        if (!force && _optiScalerLoadTask is { IsCompleted: false }) return _optiScalerLoadTask;
+        _optiScalerLoadCancellation?.Cancel();
+        _optiScalerLoadCancellation?.Dispose();
+        _optiScalerLoadCancellation = CancellationTokenSource.CreateLinkedTokenSource(_pageLifetime?.Token ?? default);
+        return _optiScalerLoadTask = LoadOptiScalerDataAsync(_optiScalerLoadCancellation.Token);
+    }
+
+    private async Task LoadOptiScalerDataAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await YieldToUiAsync(cancellationToken);
+            HashSet<string> expandedBuilds = new(
+                _allOptiScalerBuilds.Where(b => b.IsExpanded).Select(b => b.Build.SourceId),
+                StringComparer.OrdinalIgnoreCase);
+            HashSet<string> expandedSources = [.. _allOptiScalerSources.Where(s => s.IsExpanded).Select(s => s.Source.Id)];
+            List<OptiScalerSource> overlay = [.. _optiScalerOverlay ?? []];
+            var versions = new Dictionary<string, List<ExtensionVersion>>(_optiScalerVersions, StringComparer.OrdinalIgnoreCase);
+            var snapshot = await Task.Run(() => ReadOptiScalerData(overlay, versions, expandedBuilds,
+                expandedSources, cancellationToken), cancellationToken).WaitAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            foreach (var item in snapshot.Builds) ApplySavedNames(item);
+            _allOptiScalerBuilds = snapshot.Builds;
+            _allOptiScalerSources = snapshot.Sources;
+            _optiScalerLoaded = true;
+            ApplyFilter();
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Read global OptiScaler snapshot");
+            TextBlock_Status.Text = "OptiScaler 目录读取失败：" + ex.Message;
+        }
+    }
+
+    private (List<OptiScalerBuildItemViewModel> Builds, List<OptiScalerSourceItemViewModel> Sources)
+        ReadOptiScalerData(List<OptiScalerSource> overlay, Dictionary<string, List<ExtensionVersion>> versions,
+            HashSet<string> expandedBuilds, HashSet<string> expandedSources, CancellationToken cancellationToken)
+    {
+        var buildCards = new List<OptiScalerBuildItemViewModel>();
+        var sourceCards = new List<OptiScalerSourceItemViewModel>();
         string root = AppConfig.OptiScalerRootPath;
 
         if (root.Length == 0)
         {
-            ApplyFilter();
-            return;
+            return ([], []);
         }
 
         OptiScalerLibrary library = OptiLib;
-        OptiScalerBuild? selected = library.GetSelected();
-        List<OptiScalerBuild> all = library.List();
+        string? selectedId = library.GetSelected(includeDirectorySize: false, cancellationToken: cancellationToken)?.Id;
+        List<OptiScalerBuild> all = library.List(includeDirectorySize: false, cancellationToken: cancellationToken);
 
         // 来源 = 远端目录（catalog/optiscaler.json，缓存在 .hysx\catalog；首跑离线用随包种子）
         List<OptiScalerSource> sources = OptiScalerCatalog.Normalize(
-            _optiScalerOverlay ?? OptiScalerCatalog.LoadFile(RemoteCatalogService.OptiScalerCachePath));
+            overlay);
 
         var byId = new Dictionary<string, OptiScalerSource>(StringComparer.OrdinalIgnoreCase);
         foreach (OptiScalerSource source in sources)
@@ -1713,43 +1971,48 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             byId[source.Id] = source;
         }
 
-        // 「当前」= 本地已经下载好的构建（展开可以换版本）
-        foreach (OptiScalerBuild build in all)
+        // A source is one Opt; its installed builds are versions inside that card.
+        // Preserve library order, preferring the selected build as the representative.
+        foreach (var group in all.GroupBy(b => b.SourceId, StringComparer.OrdinalIgnoreCase))
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            OptiScalerBuild build = group.FirstOrDefault(b =>
+                string.Equals(b.Id, selectedId, StringComparison.OrdinalIgnoreCase)) ?? group.First();
             byId.TryGetValue(build.SourceId, out OptiScalerSource? source);
 
-            var vm = new OptiScalerBuildItemViewModel(build, selected?.Id, source)
+            OptiScalerSource? catalogSource = source ?? sources.FirstOrDefault(s =>
+                string.Equals(s.Name, build.SourceId, StringComparison.OrdinalIgnoreCase));
+            var vm = new OptiScalerBuildItemViewModel(build, selectedId, source, catalogSource)
             {
-                IsExpanded = expandedBuilds.Contains(build.Id),
+                IsExpanded = expandedBuilds.Contains(build.SourceId),
             };
 
-            ApplySavedNames(vm);
 
             // 需求5：同一来源装过的版本（下拉里选到已装过的那个 → 按钮显示「重装」）
-            foreach (OptiScalerBuild other in all.Where(b =>
-                         string.Equals(b.SourceId, build.SourceId, StringComparison.OrdinalIgnoreCase)))
+            foreach (OptiScalerBuild other in group)
             {
                 vm.InstalledVersions.Add(other.Version);
             }
 
             // 需求4：同一来源的已安装版本列表（每行一个删除），摆在版本下拉上面
-            vm.SetInstalledVersions(all
-                .Where(b => string.Equals(b.SourceId, build.SourceId, StringComparison.OrdinalIgnoreCase))
+            vm.SetInstalledVersions(group
                 .Select(b => new InstalledOptiScalerVersionRow
                 {
                     Owner = vm,
                     BuildId = b.Id,
+                    BuildDirectory = b.Directory,
+                    IsGloballyEnabled = AppConfig.IsOptiScalerBuildEnabled(b.Id),
                     Version = b.Version,
                     DisplayText = string.IsNullOrWhiteSpace(b.AssetName) ? b.Version : $"{b.Version}  ·  {b.AssetName}",
-                    IsCurrent = string.Equals(b.Id, selected?.Id, StringComparison.OrdinalIgnoreCase),
+                    IsCurrent = string.Equals(b.Id, selectedId, StringComparison.OrdinalIgnoreCase),
                 }));
 
-            if (source is not null && _optiScalerVersions.TryGetValue(source.Id, out List<ExtensionVersion>? cached))
+            if (source is not null && versions.TryGetValue(source.Id, out List<ExtensionVersion>? cached))
             {
                 vm.ApplyVersions(cached);
             }
 
-            _allOptiScalerBuilds.Add(vm);
+            buildCards.Add(vm);
         }
 
         // 「可下载」= 还没装过任何构建的来源（已经装过的在「当前」里，不重复列）
@@ -1766,15 +2029,15 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
                 IsExpanded = expandedSources.Contains(source.Id),
             };
 
-            if (_optiScalerVersions.TryGetValue(source.Id, out List<ExtensionVersion>? cached))
+            if (versions.TryGetValue(source.Id, out List<ExtensionVersion>? cached))
             {
                 vm.ApplyVersions(cached);
             }
 
-            _allOptiScalerSources.Add(vm);
+            sourceCards.Add(vm);
         }
 
-        ApplyFilter();
+        return (buildCards, sourceCards);
     }
 
     /// <summary>
@@ -1806,7 +2069,7 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
     /// 把 nvngx_dlssnr.dll 从「DLL 配置」装好的插件目录复制到构建目录。
     /// 各分支手册（wilsjo2 的 INSTALL-DLSSNR.md 第 3 步等）都要求它躺在包旁边。
     /// </summary>
-    private void Button_PlaceOptiScalerNrdll_Click(object sender, RoutedEventArgs e)
+    private async void Button_PlaceOptiScalerNrdll_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement { DataContext: OptiScalerBuildItemViewModel item })
         {
@@ -1816,9 +2079,9 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
         NrdllPlaceResult result = OptiScalerRuntime.EnsureNrdll(
             item.Build.Directory,
             _manager?.Host.AddonsPath,
-            OptiScalerBuilds
-                .Where(v => !string.Equals(v.Id, item.Id, StringComparison.OrdinalIgnoreCase))
-                .Select(v => v.Build.Directory));
+            _allOptiScalerBuilds.SelectMany(v => v.InstalledVersionRows)
+                .Where(v => !string.Equals(v.BuildId, item.Id, StringComparison.OrdinalIgnoreCase))
+                .Select(v => v.BuildDirectory));
 
         TextBlock_Status.Text = result.Message;
         _logger.LogInformation("OptiScaler nrdll: {Status} ({Source} -> {Target})",
@@ -1842,9 +2105,9 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
         List<string> replacements = OptiScalerRuntime.EnsureUpscalerReplacements(
             item.Build.Directory,
             _manager?.Host.AddonsPath,
-            OptiScalerBuilds
-                .Where(v => !string.Equals(v.Id, item.Id, StringComparison.OrdinalIgnoreCase))
-                .Select(v => v.Build.Directory));
+            _allOptiScalerBuilds.SelectMany(v => v.InstalledVersionRows)
+                .Where(v => !string.Equals(v.BuildId, item.Id, StringComparison.OrdinalIgnoreCase))
+                .Select(v => v.BuildDirectory));
 
         if (replacements.Count > 0)
         {
@@ -1869,19 +2132,22 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             ShowInfo("缺 nvngx_dlssnr.dll", result.Message, InfoBarSeverity.Warning);
         }
 
-        RefreshOptiScaler();
+        await RefreshOptiScaler();
     }
 
     private void Button_OpenOptiScalerBuild_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not FrameworkElement { DataContext: OptiScalerBuildItemViewModel item })
+        string? directory = (sender as FrameworkElement)?.DataContext switch
         {
-            return;
-        }
+            InstalledOptiScalerVersionRow row => row.BuildDirectory,
+            OptiScalerBuildItemViewModel item => item.Build.Directory,
+            _ => null,
+        };
+        if (string.IsNullOrWhiteSpace(directory)) return;
 
         try
         {
-            Process.Start(new ProcessStartInfo(item.Build.Directory) { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo(directory) { UseShellExecute = true });
         }
         catch (Exception ex)
         {
@@ -1975,7 +2241,9 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
 
         try
         {
-            List<ExtensionVersion> versions = await OptiDownloads.ListVersionsAsync(item.Source, default, force);
+            List<ExtensionVersion> versions = await ShareVersionRequestAsync(
+                "opti|" + JsonSerializer.Serialize(item.Source), force,
+                () => OptiDownloads.ListVersionsAsync(item.Source, default, force));
 
             _optiScalerVersions[item.Source.Id] = versions;
             item.ApplyVersions(versions);
@@ -2033,6 +2301,9 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
         // 一个可取消 / 可暂停的下载任务。进度显示仍用下面这个 progress（它还兼着写 item.StatusText）
         // 但取消令牌和暂停信号从这里来  之前没有它，所以下载根本停不下来。
         using var job = BeginDownloadJob($"\u6b63\u5728\u4e0b\u8f7d OptiScaler\uff08{tag}\uff09");
+        TextBlock_Status.Text = $"正在读取 OptiScaler（{tag}）的下载文件清单…";
+        _logger.LogInformation("OptiScaler download requested: {Repository} {Tag}, route={Route}",
+            item.Source.Repository, tag, PluginDownloadProxy.DescribeRoute());
 
         var progress = new Progress<DownloadProgress>(p =>
         {
@@ -2040,29 +2311,45 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
                 ? $"{p.BytesReceived / 1024d / 1024d:F1} MB"
                 : $"{p.Percent.Value:F0}%　{p.BytesReceived / 1024d / 1024d:F1} MB";
             TextBlock_Status.Text = $"正在下载 OptiScaler（{tag}）… {text}";
+            item.StatusText = TextBlock_Status.Text;
             ProgressBar_Overall.IsIndeterminate = p.Percent is null;
             ProgressBar_Overall.Value = p.Percent ?? 0;
         });
 
         try
         {
-            List<string> assets = await OptiDownloads.ListAssetsAsync(item.Source, tag);
+            OptiScalerDownloader.AssetChoices choices;
+            using (var lookup = CancellationTokenSource.CreateLinkedTokenSource(job.Token))
+            {
+                lookup.CancelAfter(TimeSpan.FromSeconds(20));
+                try { choices = await OptiDownloads.ListAssetChoicesAsync(item.Source, tag, lookup.Token).WaitAsync(lookup.Token); }
+                catch (OperationCanceledException) when (!job.Token.IsCancellationRequested)
+                { throw new TimeoutException("读取 GitHub 下载文件清单超时，请在设置中更换下载线路后重试。"); }
+            }
+            List<string> assets = choices.Names;
+            _logger.LogInformation("OptiScaler download assets: {Count}, patternMatched={Matched}", assets.Count, choices.PatternMatched);
 
             if (assets.Count == 0)
             {
                 item.StatusText = $"{tag} 里没有可下载的 .zip / .exe（7z 之类暂不支持）。";
+                TextBlock_Status.Text = item.StatusText;
                 return;
             }
 
-            string? asset = assets.Count == 1 ? assets[0] : await PickOptiScalerAssetAsync(item.Source, tag, assets);
+            string? asset = assets.Count == 1 && choices.PatternMatched ? assets[0]
+                : await PickOptiScalerAssetAsync(item.Source, tag, assets, !choices.PatternMatched);
+            job.Token.ThrowIfCancellationRequested();
             if (string.IsNullOrWhiteSpace(asset))
             {
                 item.StatusText = "已取消。";
+                TextBlock_Status.Text = item.StatusText;
                 return;
             }
 
             bool installer = OptiScalerDownloader.IsInstaller(asset);
             item.StatusText = installer ? $"正在下载安装程序 {asset}…" : $"正在下载 {asset}…";
+            TextBlock_Status.Text = item.StatusText + " 正在连接下载服务器…";
+            _logger.LogInformation("OptiScaler download selected asset: {Asset}", asset);
 
             OptiScalerLibrary library = OptiLib;
             string targetDirectory = library.DirectoryFor(item.Source.Id, tag);
@@ -2088,7 +2375,7 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             NrdllPlaceResult nrdll = OptiScalerRuntime.EnsureNrdll(
                 build.Directory,
                 _manager?.Host.AddonsPath,
-                OptiScalerBuilds.Select(v => v.Build.Directory));
+                await ReadInstalledOptiScalerDirectoriesAsync());
 
             // FGOutput=DLSSG 还需要 OptiScaler/streamline 整套 + nvngx_dlssg.dll，一并补齐
             List<string> streamline = OptiScalerRuntime.EnsureStreamline(
@@ -2101,7 +2388,7 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             List<string> upscalerReplacements = OptiScalerRuntime.EnsureUpscalerReplacements(
                 build.Directory,
                 _manager?.Host.AddonsPath,
-                OptiScalerBuilds.Select(v => v.Build.Directory));
+                await ReadInstalledOptiScalerDirectoriesAsync());
             if (upscalerReplacements.Count > 0)
             {
                 _logger.LogInformation("OptiScaler upscaler replacements: {Files}",
@@ -2128,8 +2415,15 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             _logger.LogInformation("OptiScaler MFG unlock dlssg: ok={Ok} - {Message}",
                 unlockDlssg.Ok, unlockDlssg.Message);
 
-            var nrLinkErrors = await Task.Run(() => NrRuntimeLibrary.Consolidate(AppConfig.CacheRoot,
-                _manager?.Host.AddonsPath, AppConfig.OptiScalerRootPath, AppConfig.CacheRoot));
+            TextBlock_Status.Text = item.StatusText = "正在整理本次安装的 NR 硬链接…";
+            var nrProgress = new Progress<NrRuntimeLibrary.ConsolidationProgress>(p =>
+            {
+                TextBlock_Status.Text = item.StatusText = $"正在整理 NR 硬链接（{p.Completed}/{p.Total}）…";
+                ProgressBar_Overall.IsIndeterminate = false;
+                ProgressBar_Overall.Value = p.Total == 0 ? 100 : 100d * p.Completed / p.Total;
+            });
+            var nrLinkErrors = await Task.Run(() => NrRuntimeLibrary.ConsolidateScoped(AppConfig.CacheRoot,
+                [build.Directory], nrProgress, job.Token), job.Token);
             if (nrLinkErrors.Count > 0) throw new IOException("NR 硬链接整理未完成：" + string.Join(Environment.NewLine, nrLinkErrors));
 
             finalStatus = installer
@@ -2143,7 +2437,7 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
                   (unlockDlssg.Ok ? string.Empty : $"（{unlockDlssg.Message}）");
 
             // 全库只有这一个构建：还没选过的游戏默认用它
-            int autoEnabled = AutoEnableSoleOptiScalerBuild();
+            int autoEnabled = await Task.Run(AutoEnableSoleOptiScalerBuild);
             if (autoEnabled > 0)
             {
                 finalStatus += $"　已为 {autoEnabled} 个游戏默认启用此 OptiScaler。";
@@ -2153,7 +2447,7 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             TextBlock_Status.Text = $"OptiScaler「{build.Id}」安装完成：{build.Directory}";
             _logger.LogInformation("OptiScaler installed: {Id} from {Asset}", build.Id, asset);
 
-            RefreshOptiScaler();
+            await RefreshOptiScaler();
 
             // 刷新之后列表是新的对象了，把状态挪到对应那一行（来源可能已经变成「当前」里的构建）
             string newId = OptiScalerLibrary.MakeId(item.Source.Id, tag);
@@ -2170,6 +2464,15 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             }
 
             ApplyFilter();
+        }
+        catch (OperationCanceledException) when (job.Token.IsCancellationRequested)
+        {
+            item.StatusText = TextBlock_Status.Text = "已取消下载。";
+        }
+        catch (Exception ex)
+        {
+            item.StatusText = "下载或安装失败：" + ex.Message;
+            throw;
         }
         finally
         {
@@ -2208,7 +2511,7 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
     }
 
     /// <summary>一个 release 里有多个 zip 时，弹个下拉让用户选（名字里带 Patch 的会提示）。</summary>
-    private async Task<string?> PickOptiScalerAssetAsync(OptiScalerSource source, string tag, List<string> assets)
+    private async Task<string?> PickOptiScalerAssetAsync(OptiScalerSource source, string tag, List<string> assets, bool stalePattern = false)
     {
         var combo = new ComboBox
         {
@@ -2226,6 +2529,15 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             TextWrapping = TextWrapping.Wrap,
         });
         panel.Children.Add(combo);
+
+        if (stalePattern)
+        {
+            panel.Children.Add(new TextBlock
+            {
+                Text = "目录里的文件名规则未匹配此版本。以下列出了实际发布的文件，请明确选择主包；Optional / Patch 通常是可选组件或补丁。",
+                TextWrapping = TextWrapping.Wrap,
+            });
+        }
 
         if (assets.Any(OptiScalerDownloader.LooksLikePatch))
         {
@@ -2272,13 +2584,57 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
     #region 模块（下载 / 部署 / 全局开关）
 
     /// <summary>模块「当前 / 可下载」两截：当前 = 装好的（内置 + 手动 DLL），可下载 = 目录里还没装的。</summary>
-    private void RefreshModules()
+    private Task RefreshModules() => RefreshModulesAsync(force: true);
+
+    private Task RefreshModulesAsync(bool force = false)
     {
-        HashSet<string> expanded = [.. _allModules.Where(m => m.IsExpanded).Select(m => m.Key)];
+        if (!force && _modulesLoaded) return Task.CompletedTask;
+        if (!force && _moduleLoadTask is { IsCompleted: false }) return _moduleLoadTask;
+        _moduleLoadCancellation?.Cancel();
+        _moduleLoadCancellation?.Dispose();
+        _moduleLoadCancellation = CancellationTokenSource.CreateLinkedTokenSource(_pageLifetime?.Token ?? default);
+        return _moduleLoadTask = LoadModulesAsync(_moduleLoadCancellation.Token);
+    }
 
-        _allModules = [];
-        _allModuleDownloads = [];
+    private async Task LoadModulesAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await YieldToUiAsync(cancellationToken);
+            HashSet<string> expanded = [.. _allModules.Where(m => m.IsExpanded).Select(m => m.Key)];
+            GameBiz gameBiz = CurrentGameBiz;
+            var snapshot = await Task.Run(() => ReadModulesData(expanded, gameBiz, cancellationToken),
+                cancellationToken).WaitAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            foreach (ModuleItemViewModel item in snapshot.Current)
+            {
+                ApplySavedNames(item);
+                item.InjectDelayChanged = OnModuleInjectDelayChanged;
+            }
+            _allModules = snapshot.Current;
+            _allModuleDownloads = snapshot.Available;
+            _modulesLoaded = true;
+            ApplyFilter();
+            await RefreshModuleGameVersionAsync(cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Read global module snapshot");
+            TextBlock_Status.Text = "模块目录读取失败：" + ex.Message;
+        }
+    }
 
+    private (List<ModuleItemViewModel> Current, List<ModuleDownloadItemViewModel> Available)
+        ReadModulesData(HashSet<string> expanded, GameBiz gameBiz, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        // 仅用户进入模块标签时应用模块目录；整个快照只解析一次路径。
+        ModuleCatalogFile.Apply(RemoteCatalogService.ModulesCachePath);
+        List<ModuleEntry> entries = ModuleRegistry.List();
+        int defaultDelay = AppConfig.GetDefaultInjectionDelaySeconds(gameBiz);
+        var cards = new List<ModuleItemViewModel>();
+        var downloads = new List<ModuleDownloadItemViewModel>();
         // 按用户排的注入顺序铺（没排过的在后面，保持默认次序），并填上顺序号
         IReadOnlyList<string> order = AppConfig.GetModuleOrder();
         Dictionary<string, int> rank = new(StringComparer.OrdinalIgnoreCase);
@@ -2289,7 +2645,7 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
 
         List<ModuleEntry> installed =
         [
-            .. ModuleRegistry.List()
+            .. entries
                 .Where(e => !(e.IsBuiltin && string.IsNullOrWhiteSpace(e.DllPath)))
                 .OrderBy(e => rank.TryGetValue(e.Key, out int r) ? r : int.MaxValue),
         ];
@@ -2304,7 +2660,6 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
                 OrderIndex = string.IsNullOrWhiteSpace(entry.DllPath) ? 0 : ++position,
             };
 
-            ApplySavedNames(moduleVm);
 
             // FSR 桥的「版本门」：桥的发布包把支持的原神版本写在桥 DLL 同目录的标记文件里，
             // 这里读出来摆到卡片右侧（当前游戏版本是异步读的，见 RefreshModuleGameVersionAsync），
@@ -2316,8 +2671,7 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             // 注入时机（按模块）：每张卡片一个下拉，和左侧「模块」页共用同一个值
             moduleVm.ConfigureInjectDelay(
                 AppConfig.GetModuleInjectDelaySeconds(entry.Key),
-                AppConfig.GetDefaultInjectionDelaySeconds(CurrentGameBiz));
-            moduleVm.InjectDelayChanged = OnModuleInjectDelayChanged;
+                defaultDelay);
 
             // 需求4：模块的已安装版本列表（每个版本目录一行 + 删除）
             if (entry.Definition is { IsDirect: false } definition)
@@ -2333,31 +2687,21 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
                     }));
             }
 
-            _allModules.Add(moduleVm);
+            cards.Add(moduleVm);
         }
 
-        // 需求3：本地装过的手动 DLL 如果能按文件名对上目录里的某个模块，
-        // 说明它就是这个模块 —— 可下载那边不再重复列一遍。
-        HashSet<string> installedDllNames = [
-            .. _allModules
-                .Where(m => !string.IsNullOrWhiteSpace(m.DllPath))
-                .Select(m => Path.GetFileName(m.DllPath))
-                .Where(n => !string.IsNullOrWhiteSpace(n))!
-        ];
+        // Reuse the registry's identity decision. An arbitrary version.dll must not
+        // hide every downloadable module that happens to use that proxy name.
+        var installedCatalogIds = new HashSet<string>(entries
+            .Where(e => !string.IsNullOrWhiteSpace(e.DllPath) && e.CatalogId is not null)
+            .Select(e => e.CatalogId!), StringComparer.OrdinalIgnoreCase);
 
-        foreach (ModuleDefinition module in ModuleRegistry.All())
+        foreach (ModuleEntry missing in entries.Where(e => e.IsBuiltin && string.IsNullOrWhiteSpace(e.DllPath)))
         {
-            string? resolved = ModuleRegistry.ResolveDllPath(module);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (missing.Definition is not { } module) continue;
 
-            // 已经装过（目录里能解析到 DLL）→ 在「当前」里，不重复列
-            if (resolved is not null)
-            {
-                continue;
-            }
-
-            // 需求3：本地「添加 DLL…」加进来的那个文件，如果文件名跟这个模块要装的
-            // DLL 对得上，就认为它们是同一个东西 —— 「可下载」里不再重复出现。
-            if (installedDllNames.Contains(Path.GetFileName(module.DllHint)))
+            if (installedCatalogIds.Contains(module.Id))
             {
                 continue;
             }
@@ -2368,17 +2712,17 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
                 downloadVm.InstalledTags.Add(tag);
             }
 
-            _allModuleDownloads.Add(downloadVm);
+            downloads.Add(downloadVm);
         }
 
-        ApplyFilter();
+        return (cards, downloads);
     }
 
     /// <summary>
     /// 模块卡片右侧的「当前游戏版本」：本地游戏版本得读游戏目录（异步），取回来回填给所有模块卡片
     /// （只有带了版本标记文件的 FSR 桥会显示那一块）。读不到就保持「未知」—— 不拿它当「不支持」。
     /// </summary>
-    private async Task RefreshModuleGameVersionAsync()
+    private async Task RefreshModuleGameVersionAsync(CancellationToken cancellationToken = default)
     {
         if (CurrentGameId is not { } gameId || _allModules.Count == 0)
         {
@@ -2386,16 +2730,21 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
         }
 
         Version? gameVersion = null;
+        List<ModuleItemViewModel> modules = _allModules;
         try
         {
-            gameVersion = await _gameLauncherService.GetLocalGameVersionAsync(gameId);
+            gameVersion = await Task.Run(() => GameLauncher.GetLocalGameVersionAsync(gameId), cancellationToken)
+                .WaitAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { return; }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Read local game version for module cards");
         }
 
-        foreach (ModuleItemViewModel module in _allModules)
+        if (!ReferenceEquals(modules, _allModules)) return;
+        foreach (ModuleItemViewModel module in modules)
         {
             module.SetBridgeGameVersion(gameVersion);
         }
@@ -2467,7 +2816,7 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
     }
 
     /// <summary>拉一个模块能装的版本（GitHub tag，新 → 旧）</summary>
-    private static async Task<List<ExtensionVersion>> ListModuleVersionsAsync(ModuleDefinition module, bool force)
+    private async Task<List<ExtensionVersion>> ListModuleVersionsAsync(ModuleDefinition module, bool force)
     {
         var source = new OptiScalerSource
         {
@@ -2477,7 +2826,8 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             TagPattern = module.TagPattern,
         };
 
-        return await Task.Run(() => new OptiScalerDownloader().ListVersionsAsync(source, default, force));
+        return await ShareVersionRequestAsync("opti|" + JsonSerializer.Serialize(source), force,
+            () => new OptiScalerDownloader().ListVersionsAsync(source, default, force));
     }
 
     /// <summary>「可下载」卡片：拉版本列表铺进下拉</summary>
@@ -2540,7 +2890,7 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             AppConfig.SetManualModuleDlls(list);
             AppConfig.SetManualModuleDllEnabled(file, true);
             TextBlock_Status.Text = $"已添加模块 DLL：{file}";
-            RefreshModules();
+            await RefreshModules();
         }
         catch (Exception ex)
         {
@@ -2570,9 +2920,9 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
         }
     }
 
-    private void Button_RefreshModules_Click(object sender, RoutedEventArgs e)
+    private async void Button_RefreshModules_Click(object sender, RoutedEventArgs e)
     {
-        RefreshModules();
+        await RefreshModules();
         TextBlock_Status.Text = "模块列表已刷新。";
     }
 
@@ -2650,7 +3000,12 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             {
                 string result = await ModuleRegistry.InstallAsync(
                     module,
-                    progress: null,
+                    progress: new Progress<DownloadProgress>(p =>
+                    {
+                        ProgressBar_Overall.IsIndeterminate = p.Percent is null;
+                        ProgressBar_Overall.Value = p.Percent ?? 0;
+                        TextBlock_Status.Text = $"正在下载模块「{module.Name}」… {p.BytesReceived / 1048576d:F1} MB";
+                    }),
                     confirmBeforeRun: async _ => await ConfirmModuleSetupAsync(module),
                     tag: row.Tag);
 
@@ -2667,7 +3022,7 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
                 row.Owner.CanInteract = true;
             }
 
-            RefreshModules();
+            await RefreshModules();
             await Task.CompletedTask;
         });
     }
@@ -2762,7 +3117,12 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
 
                 string result = await ModuleRegistry.InstallAsync(
                     item.Module,
-                    progress: null,
+                    progress: new Progress<DownloadProgress>(p =>
+                    {
+                        ProgressBar_Overall.IsIndeterminate = p.Percent is null;
+                        ProgressBar_Overall.Value = p.Percent ?? 0;
+                        TextBlock_Status.Text = $"正在下载模块「{item.Name}」… {p.BytesReceived / 1048576d:F1} MB";
+                    }),
                     confirmBeforeRun: async _ => await ConfirmModuleSetupAsync(item.Module),
                     tag: tag);
 
@@ -2781,7 +3141,7 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
                 item.CanInteract = true;
             }
 
-            RefreshModules();
+            await RefreshModules();
             await Task.CompletedTask;
         });
     }
@@ -2839,7 +3199,7 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             }
 
             // 重建列表：版本号、build.json、顺序号都会跟着变
-            RefreshModules();
+            await RefreshModules();
 
             // 重建出来的卡片版本下拉是空的（VersionsLoaded=false），把它重新铺一遍，
             // 「(当前)」也就指到刚装好的那个 tag 上
@@ -3040,14 +3400,31 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
     /// 本地包安装器：把当前 HoYoShade / OptiScaler / 缓存根都接上。
     /// 覆盖包要往这些目录整棵盖，盖完还要把 dll / 插件的版本归档认下来。
     /// </summary>
-    private LocalPackageInstaller CreateLocalPackageInstaller()
+    private static Task<List<string>> ReadInstalledOptiScalerDirectoriesAsync()
+    {
+        string root = AppConfig.OptiScalerRootPath;
+        return Task.Run(() => root.Length == 0 ? new List<string>()
+            : new OptiScalerLibrary(root).List(includeDirectorySize: false).Select(b => b.Directory).ToList());
+    }
+
+    private async Task<LocalPackageInstaller> CreateLocalPackageInstallerAsync()
     {
         // 别直接用页面自己的 _manager：首进页面时异步刷新可能还没跑完（或当时解析失败），
         // _manager 还是 null —— 这时点「本地安装…」会被误判成「没装 HoYoShade」
         // （实测：完整包首进页面就导覆盖包，guard 误报；刷新一次后同一目录又能解析）。
         // 安装前单独解析一次，拿当前真实状态。
         string resolveReason = string.Empty;
-        ExtensionManagerService? manager = _manager ?? PluginHostLocator.ResolveManager(out resolveReason);
+        ExtensionManagerService? manager = _manager;
+        if (manager is null)
+        {
+            var resolved = await Task.Run(() =>
+            {
+                ExtensionManagerService? found = PluginHostLocator.ResolveManager(out string reason);
+                return (Manager: found, Reason: reason);
+            });
+            manager = resolved.Manager;
+            resolveReason = resolved.Reason;
+        }
         if (manager is null)
         {
             _logger.LogWarning("本地安装前解析 HoYoShade 目录失败：{Reason}", resolveReason);
@@ -3057,10 +3434,11 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             AppConfig.OptiScalerRootPath,
             manager?.Host.AddonsPath ?? string.Empty,
             AppConfig.ModulesRootPath,
-            OptiScalerBuilds.Select(b => b.Build.Directory),
+            await ReadInstalledOptiScalerDirectoriesAsync(),
             manager?.Host.RootPath,
             manager?.Host,
-            AppConfig.CacheRoot);
+            AppConfig.CacheRoot,
+            AppConfig.AppVersion);
     }
 
     /// <summary>
@@ -3094,8 +3472,8 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
                     InfoBarSeverity.Success);
                 break;
             case LocalPackageKind.OptiScaler:
-                RefreshOptiScaler();
-                int auto = AutoEnableSoleOptiScalerBuild();
+                await RefreshOptiScaler();
+                int auto = await Task.Run(AutoEnableSoleOptiScalerBuild);
                 if (auto > 0)
                 {
                     TextBlock_Status.Text = result.Summary + $"；已为 {auto} 个游戏默认启用。";
@@ -3103,17 +3481,17 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
                 }
                 break;
             case LocalPackageKind.Module:
-                RefreshModules();
+                await RefreshModules();
                 break;
             case LocalPackageKind.Overlay:
                 // 覆盖包把整棵 HoYoShade / OptiScaler 换掉了：插件卡、OptiScaler 构建、预设都要重读
                 await ReloadPluginDataAsync();
-                RefreshOptiScaler();
+                await RefreshOptiScaler();
 
                 // 包里的 GamePack（auto.json）已铺进各游戏包目录：动作确认现在就办，
                 // 确认后立即执行（一次性；启动前的 runOnLaunch 靠 once 记账自动跳过）。
-                // 没有 auto.json 的旧包这里直接返回空串，行为不变。
-                string packSummary = result.GamePackReplaced
+                // 路径绑定在动作确认前完成；没有 auto.json 也会返回绑定结果。
+                PackImportActionResult packActions = result.GamePackReplaced
                     ? await OverlayPackActionPrompter.PromptAndRunAsync(
                         XamlRoot,
                         _manager?.Host ?? PluginHostLocator.Resolve(out _),
@@ -3122,11 +3500,8 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
                             ? []
                             : [result.GamePackGameHint]),
                         refreshReimportedPack: true)
-                    : string.Empty;
-                if (packSummary.Length > 0)
-                {
-                    ShowInfo("覆盖包动作执行完成", packSummary, InfoBarSeverity.Success);
-                }
+                    : new(string.Empty);
+                ShowPackActionResult(packActions);
                 break;
         }
 
@@ -3161,13 +3536,14 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             return;
         }
 
-        LocalPackageInstaller installer = CreateLocalPackageInstaller();
+        LocalPackageInstaller installer = await CreateLocalPackageInstallerAsync();
 
         await InstallLocalFileWithProgressAsync(installer, file);
     }
 
     private async Task InstallLocalFileWithProgressAsync(LocalPackageInstaller installer, string file)
     {
+        var timer = Stopwatch.StartNew();
         bool acceptingProgress = true;
         var progress = new LocalInstallProgressReporter(p => DispatcherQueue.TryEnqueue(() =>
         {
@@ -3178,13 +3554,20 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
         }));
         try
         {
+            _logger.LogInformation("Local package installation starting: {Path}", file);
             LocalPackageInstallResult result = await installer.InstallAsync(file, progress: progress);
+            _logger.LogInformation("Local package files installed: {Path}; kind={Kind}; target={Target}; installMs={InstallMs}",
+                file, result.Kind, result.TargetPath, timer.ElapsedMilliseconds);
             acceptingProgress = false;
             ProgressBar_Overall.IsIndeterminate = false;
             ProgressBar_Overall.Value = 92;
-            TextBlock_Status.Text = "文件安装完成，正在刷新插件与确认覆盖包动作…";
+            TextBlock_Status.Text = result.Kind == LocalPackageKind.Overlay
+                ? "文件安装完成，正在刷新插件与确认覆盖包动作…"
+                : "文件安装完成，正在刷新列表…";
             await ApplyLocalInstallResultAsync(result, file);
             ProgressBar_Overall.Value = 100;
+            _logger.LogInformation("Local package installation completed: {Path}; totalMs={TotalMs}",
+                file, timer.ElapsedMilliseconds);
         }
         finally { acceptingProgress = false; }
     }
@@ -3494,7 +3877,7 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
     private void Button_ModuleMoveDown_Click(object sender, RoutedEventArgs e)
         => MoveModule(sender, +1);
 
-    private void MoveModule(object sender, int delta)
+    private async void MoveModule(object sender, int delta)
     {
         if (sender is not FrameworkElement { DataContext: ModuleItemViewModel vm })
         {
@@ -3511,7 +3894,7 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             return;
         }
 
-        RefreshModules();
+        await RefreshModules();
 
         TextBlock_Status.Text = delta < 0
             ? $"「{name}」上移了一位（更早注入）。"
@@ -3613,8 +3996,12 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
 
         string file = paths[0];
 
+        _logger.LogInformation("Plugin drop received: {Path}; busy={Busy}", file, _isWorking);
+        if (RejectInvalidDrop(file)) return;
+
         if (_isWorking)
         {
+            _logger.LogWarning("Plugin drop deferred: page busy; path={Path}", file);
             ShowInfo("正忙", "当前有操作在进行，等它结束再拖一次。", InfoBarSeverity.Warning);
             return;
         }
@@ -3631,14 +4018,10 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
 
     private async Task InstallDroppedFileAsync(string? file)
     {
+        if (RejectInvalidDrop(file)) return;
         await RunAsync(async () =>
         {
-            if (string.IsNullOrWhiteSpace(file) || !File.Exists(file))
-            {
-                return;
-            }
-
-            ExtensionManifest? manifest = ReadManifestFromPackage(file);
+            ExtensionManifest? manifest = ReadManifestFromPackage(file!);
             if (manifest is not null)
             {
                 manifest.Source = new ExtensionSource { Type = ExtensionSourceType.Local, Url = file };
@@ -3646,10 +4029,21 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
                 return;
             }
 
-            LocalPackageInstaller installer = CreateLocalPackageInstaller();
+            LocalPackageInstaller installer = await CreateLocalPackageInstallerAsync();
 
-            await InstallLocalFileWithProgressAsync(installer, file);
+            await InstallLocalFileWithProgressAsync(installer, file!);
         });
+    }
+
+    private bool RejectInvalidDrop(string? file)
+    {
+        string? error = LocalPackageDropInput.GetValidationError(file);
+        if (error is null) return false;
+        _logger.LogWarning("Plugin drop rejected: path={Path}; reason={Reason}", file, error);
+        TextBlock_Status.Text = error;
+        ShowInfo("拖入文件未安装", error, InfoBarSeverity.Warning);
+        InAppToast.MainWindow?.Information("拖入文件未安装", error, 10000);
+        return true;
     }
 
     #endregion
@@ -3811,8 +4205,10 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
         try
         {
             item.VersionsHint = "正在获取版本列表…";
-            List<ExtensionVersion> versions = await Task.Run(
-                () => _manager.ListVersionsAsync(item.Manifest, 30, default, force));
+            ExtensionManagerService manager = _manager;
+            List<ExtensionVersion> versions = await ShareVersionRequestAsync(
+                "plugin|" + JsonSerializer.Serialize(item.Manifest.Source), force,
+                () => manager.ListVersionsAsync(item.Manifest, 30, default, force));
 
             item.ApplyVersions(versions);
 
@@ -3836,6 +4232,18 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             item.VersionsLoaded = true;
             item.VersionsHint = "拉版本列表失败：" + ex.Message;
         }
+    }
+
+    /// <summary>同一来源的展开/下拉共享正在进行的请求；手动强刷与普通缓存读取分开。</summary>
+    private async Task<List<ExtensionVersion>> ShareVersionRequestAsync(
+        string key, bool force, Func<Task<List<ExtensionVersion>>> fetch)
+    {
+        key += force ? "|force" : "|cached";
+        if (_versionRequests.TryGetValue(key, out var pending)) return await pending;
+        var request = Task.Run(fetch);
+        _versionRequests[key] = request;
+        try { return await request; }
+        finally { _versionRequests.Remove(key); }
     }
 
     /// <summary>
@@ -4343,7 +4751,7 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
         }
 
         var library = new OptiScalerLibrary(root);
-        List<OptiScalerBuild> builds = library.List();
+        List<OptiScalerBuild> builds = library.List(includeDirectorySize: false);
         if (builds.Count != 1)
         {
             return 0;
@@ -4464,13 +4872,17 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             return;
         }
 
+        using var operation = BeginPageOperation("插件 / 组件安装与配置");
         _isWorking = true;
+        CancelPassiveLoads();
         ProgressBar_Overall.Value = 0;
         ProgressBar_Overall.IsIndeterminate = true;
         ProgressBar_Overall.Visibility = Visibility.Visible;
 
         try
         {
+            // 读取任务的 WaitAsync 可立即取消，不让安装等待整库扫描；旧快照不能再回填。
+            if (_localRefreshTask is not null) await _localRefreshTask;
             await action();
         }
         catch (Exception ex)
@@ -4484,12 +4896,21 @@ public sealed partial class GlobalPluginPage : PageBase, IShellFileDropTarget
             _isWorking = false;
             ProgressBar_Overall.IsIndeterminate = false;
             ProgressBar_Overall.Visibility = Visibility.Collapsed;
+            RefreshPendingCatalog();
+            _ = EnsureSelectedTabAsync();
         }
     }
 
     #endregion
 
     #region InfoBar
+
+    private void ShowPackActionResult(PackImportActionResult result)
+    {
+        if (result.Summary.Length == 0) return;
+        ShowInfo(result.HasFailures ? "覆盖包安装未全部完成" : "覆盖包安装完成",
+            result.Summary, result.HasFailures ? InfoBarSeverity.Warning : InfoBarSeverity.Success);
+    }
 
     private void ShowInfo(string title, string message, InfoBarSeverity severity)
     {
@@ -4976,8 +5397,7 @@ public sealed partial class InstalledPluginVersionRow : ObservableObject
     /// （文件和 tag 选中同一张翻译表）。找不到就不显示「汉化」按钮。
     /// </para>
     /// </summary>
-    public string? LocalizeTargetFile
-        => _localizeTargetFile ??= FindTargetFile();
+    public string? LocalizeTargetFile => _localizeTargetFile;
 
     private string? FindTargetFile()
     {
@@ -5046,12 +5466,18 @@ public sealed partial class InstalledPluginVersionRow : ObservableObject
         => _localizeTables ??= AddonLocalizer.LoadTables(GlobalPluginPage.I18nTableDirectory);
 
     /// <summary>这个版本的文件有翻译表才显示「汉化」（内置表现在只剩 renodx-dlss 一族）</summary>
-    public bool CanLocalize => LocalizeTargetFile is not null
-        && AddonLocalizer.SelectTable(LocalizeTables, Path.GetFileName(LocalizeTargetFile)) is not null;
+    private bool _canLocalize;
+    public bool CanLocalize
+    {
+        get { _ = LoadLocalizeStateAsync(); return _canLocalize; }
+    }
 
     public Visibility CanLocalizeVisibility => CanLocalize ? Visibility.Visible : Visibility.Collapsed;
 
     private bool? _isLocalized;
+    private Task<bool>? _localizeStateTask;
+    private int _localizeStateGeneration;
+    private Exception? _localizeStateError;
 
     /// <summary>
     /// 这个版本是不是汉化状态：有备份**而且**盘上那份跟备份内容不一样（= 补丁确实还在）。
@@ -5062,23 +5488,71 @@ public sealed partial class InstalledPluginVersionRow : ObservableObject
     {
         get
         {
-            if (_isLocalized is null)
-            {
-                string? file = LocalizeTargetFile;
-                string? backup = file is null
-                    ? null
-                    : AddonLocalizer.BackupPathOf(file, GlobalPluginPage.I18nBackupDirectory);
-
-                _isLocalized = file is not null
-                    && backup is not null
-                    && !AddonLocalizationJob.SameContent(file, backup);
-            }
-
-            return _isLocalized.Value;
+            _ = LoadLocalizeStateAsync();
+            return _isLocalized ?? false;
         }
     }
 
-    public string LocalizeButtonText => IsLocalized ? "已汉化·还原" : "汉化";
+    private Task<bool> LoadLocalizeStateAsync()
+        => _isLocalized is bool state ? Task.FromResult(state)
+            : _localizeStateTask ??= ReadLocalizeStateAsync(_localizeStateGeneration);
+
+    public async Task<bool> EnsureLocalizeStateAsync()
+    {
+        bool localized = await LoadLocalizeStateAsync();
+        if (_localizeStateError is { } error)
+            throw new IOException("无法核对该版本的汉化备份，请刷新后重试。", error);
+        return localized;
+    }
+
+    private async Task<bool> ReadLocalizeStateAsync(int generation)
+    {
+        string? file = null;
+        bool canLocalize = false;
+        bool localized = false;
+        Exception? failure = null;
+        try
+        {
+            var result = await Task.Run(() =>
+            {
+                // 查找归档、游戏包、翻译表也会读磁盘，必须和内容比较一起离开 getter/UI 线程。
+                string? target = FindTargetFile();
+                bool supported = target is not null
+                    && AddonLocalizer.SelectTable(LocalizeTables, Path.GetFileName(target)) is not null;
+                string? backup = target is null ? null
+                    : AddonLocalizer.BackupPathOf(target, GlobalPluginPage.I18nBackupDirectory);
+                bool changed = target is not null && backup is not null && !AddonLocalizationJob.SameContent(target, backup);
+                return (File: target, Supported: supported, Localized: changed);
+            });
+            file = result.File;
+            canLocalize = result.Supported;
+            localized = result.Localized;
+        }
+        catch (Exception ex) { failure = ex; }
+        if (generation == _localizeStateGeneration)
+        {
+            _isLocalized = localized;
+            _localizeTargetFile = file;
+            _canLocalize = canLocalize;
+            _localizeStateError = failure;
+            OnPropertyChanged(nameof(CanLocalize));
+            OnPropertyChanged(nameof(CanLocalizeVisibility));
+            OnPropertyChanged(nameof(IsLocalized));
+            OnPropertyChanged(nameof(LocalizeButtonText));
+            OnPropertyChanged(nameof(LocalizeButtonTooltip));
+        }
+        return localized;
+    }
+
+    public string LocalizeButtonText
+    {
+        get
+        {
+            _ = LoadLocalizeStateAsync();
+            return _localizeStateError is not null ? "检查失败" : _isLocalized is null
+                ? "检查中…" : _isLocalized.Value ? "已汉化·还原" : "汉化";
+        }
+    }
 
     public string LocalizeButtonTooltip => IsLocalized
         ? "这个版本已按翻译表替换成中文；点击从备份还原成原版（重启游戏生效）"
@@ -5088,6 +5562,9 @@ public sealed partial class InstalledPluginVersionRow : ObservableObject
     public void RefreshLocalizeState()
     {
         _isLocalized = null;
+        _localizeStateTask = null;
+        _localizeStateGeneration++;
+        _localizeStateError = null;
         OnPropertyChanged(nameof(IsLocalized));
         OnPropertyChanged(nameof(LocalizeButtonText));
         OnPropertyChanged(nameof(LocalizeButtonTooltip));
@@ -5125,6 +5602,7 @@ public partial class AddonFileItemViewModel : ObservableObject
     private readonly Action<AddonFileItemViewModel, bool>? _onToggle;
     private readonly string? _version;
     private readonly string? _branch;
+    private readonly bool _hasLocalizationBackup;
 
     private bool _suppress;
 
@@ -5152,6 +5630,8 @@ public partial class AddonFileItemViewModel : ObservableObject
         Slug = info.Slug;
         Directory = directory;
         FileName = info.FileName;
+        _hasLocalizationBackup = AddonLocalizer.BackupPathOf(Path.Combine(directory, info.FileName),
+            GlobalPluginPage.I18nBackupDirectory) is not null;
         GloballyDisabled = info.IsRenamedDisabled;
 
         // 名字里没版本就读 PE（dlss5-bridge 就是这样：文件名没版本，PE 里是 1.4.13-pre7）
@@ -5234,7 +5714,7 @@ public partial class AddonFileItemViewModel : ObservableObject
 
     /// <summary>汉化过（有备份）才显示「还原」</summary>
     public Visibility RestoreVisibility
-        => AddonLocalizer.BackupPathOf(FullPath, GlobalPluginPage.I18nBackupDirectory) is not null
+        => _hasLocalizationBackup
             ? Visibility.Visible
             : Visibility.Collapsed;
 
@@ -5298,14 +5778,16 @@ public interface IOptiScalerVersionHost
     string? TagOf(string? display);
 }
 
-/// <summary>「OptiScaler」那一栏「当前」里的一行：一个已经下载到本地的构建。</summary>
+/// <summary>「OptiScaler」当前列表的一张来源卡片，包含该来源的全部本地版本。</summary>
 public sealed partial class OptiScalerBuildItemViewModel : ObservableObject, IOptiScalerVersionHost
 {
     private readonly Dictionary<string, string> _versionTags = new(StringComparer.OrdinalIgnoreCase);
 
-    public OptiScalerBuildItemViewModel(OptiScalerBuild build, string? selectedId, OptiScalerSource? source)
+    public OptiScalerBuildItemViewModel(OptiScalerBuild build, string? selectedId, OptiScalerSource? source,
+        OptiScalerSource? catalogSource = null)
     {
         Build = build;
+        CatalogSource = catalogSource ?? source;
         Enabled = string.Equals(build.Id, selectedId, StringComparison.OrdinalIgnoreCase);
         Source = source ?? new OptiScalerSource
         {
@@ -5315,7 +5797,8 @@ public sealed partial class OptiScalerBuildItemViewModel : ObservableObject, IOp
             Description = string.Empty,
         };
         CurrentVersion = build.Version;
-        IsGloballyEnabled = AppConfig.IsOptiScalerBuildEnabled(build.Id);
+        HasNrdll = OptiScalerRuntime.HasNrdll(build.Directory);
+        CanOpenFolder = Directory.Exists(build.Directory);
     }
 
     public OptiScalerBuild Build { get; }
@@ -5329,12 +5812,7 @@ public sealed partial class OptiScalerBuildItemViewModel : ObservableObject, IOp
     /// 这里按 id → 名字 → 仓库名 三级去目录里找，找到就用目录那份（卡片就复用了可下载卡片的信息）。
     /// 找不到才退回本地记的字符串。
     /// </summary>
-    public OptiScalerSource? CatalogSource
-        => OptiScalerCatalog.Find(OptiScalerCatalog.LoadFile(RemoteCatalogService.OptiScalerCachePath), Build.SourceId)
-           ?? OptiScalerCatalog.Normalize(OptiScalerCatalog.LoadFile(RemoteCatalogService.OptiScalerCachePath)).FirstOrDefault(s =>
-               string.Equals(s.Name, Build.SourceId, StringComparison.OrdinalIgnoreCase)
-               || (!string.IsNullOrWhiteSpace(Source.Repository)
-                   && string.Equals(s.Repository, Source.Repository, StringComparison.OrdinalIgnoreCase)));
+    public OptiScalerSource? CatalogSource { get; }
 
     /// <summary>来源名字：目录里找得到就用那个（更完整），否则退回本地记的 id</summary>
     public string SourceName => CatalogSource?.Name ?? Source.Name;
@@ -5371,7 +5849,7 @@ public sealed partial class OptiScalerBuildItemViewModel : ObservableObject, IOp
                 parts.Add(EffectiveVersion);
             }
 
-            parts.Add($"{Build.SizeBytes / 1024d / 1024d:F1} MB");
+            if (Build.SizeBytes > 0) parts.Add($"{Build.SizeBytes / 1024d / 1024d:F1} MB");
             parts.Add(InstallerOnly
                 ? "安装程序（装到游戏目录，不参与注入）"
                 : Build.DllPath is null ? "包里没找到 OptiScaler.dll" : Path.GetFileName(Build.DllPath));
@@ -5389,13 +5867,13 @@ public sealed partial class OptiScalerBuildItemViewModel : ObservableObject, IOp
     public Visibility NoDllVisibility => Build.DllPath is null && !InstallerOnly ? Visibility.Visible : Visibility.Collapsed;
 
     /// <summary>构建目录里有没有神经渲染运行时（各 OptiScaler 分支的手册都要求放在包旁边）</summary>
-    public bool HasNrdll => OptiScalerRuntime.HasNrdll(Build.Directory);
+    public bool HasNrdll { get; }
 
     /// <summary>有可注入的 dll、但缺 nvngx_dlssnr.dll → 黄字提示 + 「放入」按钮</summary>
     public Visibility MissingNrdllVisibility
         => Build.DllPath is not null && !HasNrdll ? Visibility.Visible : Visibility.Collapsed;
 
-    public bool CanOpenFolder => Directory.Exists(Build.Directory);
+    public bool CanOpenFolder { get; }
 
     /// <summary>只读：true = 当前使用的那个构建（状态由左侧新的 OptiScaler 页面写下）</summary>
     public bool Enabled { get; }
@@ -5468,10 +5946,6 @@ public sealed partial class OptiScalerBuildItemViewModel : ObservableObject, IOp
 
     [ObservableProperty]
     private bool canInteract = true;
-
-    /// <summary>这个构建自己的全局开关（AppConfig 里按构建 id 记；关掉后哪个游戏都不注入）</summary>
-    [ObservableProperty]
-    private bool isGloballyEnabled;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ExpandedVisibility))]
@@ -5570,6 +6044,11 @@ public sealed class InstalledOptiScalerVersionRow
     public OptiScalerBuildItemViewModel Owner { get; set; } = null!;
 
     public string BuildId { get; set; } = string.Empty;
+
+    public string BuildDirectory { get; set; } = string.Empty;
+
+    /// <summary>Each version retains its own availability; grouping never changes it.</summary>
+    public bool IsGloballyEnabled { get; set; }
 
     /// <summary>版本 tag（重装用）</summary>
     public string Version { get; set; } = string.Empty;

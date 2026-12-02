@@ -113,9 +113,14 @@
                         Click="Button_AutoFind_Click"
                         Content="自动查找"
                         ToolTipService.ToolTip="手动指定 → %AppData%\XXMI Launcher → 开始菜单里的 XXMI 快捷方式 → 注册表卸载项 → 各盘浅层目录" />
-                <Button x:Name="Button_Browse" Grid.Column="5"
-                        Click="Button_Browse_Click"
-                        Content="选择…" />
+                <StackPanel Grid.Column="5" Orientation="Horizontal" Spacing="6">
+                    <Button x:Name="Button_Browse"
+                            Click="Button_Browse_Click"
+                            Content="选择实例…" />
+                    <Button x:Name="Button_ScanFolder"
+                            Click="Button_ScanFolder_Click"
+                            Content="扫描文件夹…" />
+                </StackPanel>
                 <Button Grid.Column="6"
                         Click="Button_OpenInstance_Click"
                         Content="打开目录" />
@@ -148,6 +153,7 @@
                                 <FontIcon Glyph="&#xE72C;" />
                             </MenuFlyoutItem.Icon>
                         </MenuFlyoutItem>
+                        <MenuFlyoutItem Click="Button_ResetScanFolder_Click" Text="使用来源默认目录" />
                         <MenuFlyoutSeparator />
                         <MenuFlyoutItem Click="Button_ImportFolder_Click" Text="导入文件夹…">
                             <MenuFlyoutItem.Icon>

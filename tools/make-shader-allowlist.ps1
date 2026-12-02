@@ -21,7 +21,7 @@
 
 .PARAMETER ShadeRoot
   HoYoShade 框架目录（里面有 reshade-shaders\Shaders 与 reshade-shaders\Textures）。
-  默认按 参数 → HYSHADE_SHADE_SOURCE → 仓库下 HoYoShade → D:\APPS\HoYoShadeHub\HoYoShade 顺序找。
+  默认按 参数 → HYSHADE_SHADE_SOURCE → 仓库下 HoYoShade → lib\assets\HoYoShade → D:\APPS\HoYoShadeHub\HoYoShade 顺序找。
 
 .PARAMETER OutDir
   清单输出目录，默认 build\shader-allowlist。
@@ -60,6 +60,7 @@ function Resolve-ShadeRoot {
     if ($Explicit) { $candidates += $Explicit }
     if ($env:HYSHADE_SHADE_SOURCE) { $candidates += $env:HYSHADE_SHADE_SOURCE }
     $candidates += (Join-Path $PSScriptRoot "..\HoYoShade")
+    $candidates += (Join-Path $PSScriptRoot "..\lib\assets\HoYoShade")
     $candidates += "D:\APPS\HoYoShadeHub\HoYoShade"
 
     foreach ($c in $candidates) {

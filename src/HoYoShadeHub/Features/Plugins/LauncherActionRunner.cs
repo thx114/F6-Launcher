@@ -10,6 +10,7 @@ using HoYoShadeHub.Features.GameLauncher;
 using HoYoShadeHub.Features.GameSetting;
 using HoYoShadeHub.Features.GameSelector;
 using HoYoShadeHub.Features.OptiScaler;
+using HoYoShadeHub.Features.Screenshot;
 using HoYoShadeHub.Features.Xxmi;
 using Microsoft.Extensions.Logging;
 using Microsoft.UI.Xaml;
@@ -54,6 +55,14 @@ public sealed class LauncherActionContext
     /// <summary>true = 用户点了按钮（可以弹窗）；false = 启动前自动跑（UI 弹窗类动作跳过）</summary>
     public bool Interactive { get; init; }
 
+    /// <summary>Only Program.RunStepsJson sets this after validating a one-step click CLI batch.</summary>
+    public bool IsValidatedClickCli { get; init; }
+
+    /// <summary>Only Program.RunStepsJson sets this after validating a one-step capture CLI batch.</summary>
+    public bool IsValidatedCaptureCli { get; init; }
+
+    public bool IsValidatedActivationCli { get; init; }
+
     /// <summary>进度汇报（写状态栏 / 日志）</summary>
     public Action<string>? Report { get; init; }
 
@@ -66,7 +75,7 @@ public sealed class LauncherActionContext
 /// pending、未知身份、失败/partial 或上下文失效立即返回结构化 blocked，停止动作与外层批次。
 /// 所有接口名大小写不敏感；手动内置开关仍是独立可重复操作。
 /// </summary>
-public static class LauncherActionRunner
+public static partial class LauncherActionRunner
 {
     private static readonly ILogger _logger = AppConfig.GetLogger<GamePluginPage>();
 
@@ -82,13 +91,33 @@ public static class LauncherActionRunner
             return PackActionOncePolicy.Block("✗ 覆盖包动作内容已变化，请显式重新确认；动作批次已阻断。", PackActionOncePolicy.BlockReason.ContextChanged);
         action = boundAction;
         string hash = fromPack ? snapshot!.Hash : string.Empty;
+        PackStepSelection? selection = fromPack && context.GameBiz is { } selectionGame
+            ? PackActionConsent.TrySelection(selectionGame.Value, hash) : null;
+        bool StepEnabled(PackAutoAction candidate, int index) => selection?.IsEnabled(candidate, index) ?? !fromPack;
         bool Current() => (context.IsContextCurrent?.Invoke() ?? true)
-            && (!fromPack || (context.GameBiz is { } biz && PackActionConsent.IsConsented(biz.Value, hash)
-                && !PackActionConsent.DisabledActions(biz.Value, hash).Contains(action.Name)));
+            && (!fromPack || (context.GameBiz is { } biz
+                && selection is not null && selection.HasEnabledSteps(action)
+                && PackActionConsent.TrySelection(biz.Value, hash) is { } currentSelection
+                && currentSelection.DisabledActions.SetEquals(selection.DisabledActions)
+                && currentSelection.DisabledSteps.SetEquals(selection.DisabledSteps)));
         if (!Current()) return PackActionOncePolicy.Block("✗ 未获同意、已禁用或上下文已变化；动作批次已阻断。", PackActionOncePolicy.BlockReason.ContextChanged);
+        IEnumerable<PackAutoAction> requirementActions = fromPack
+            ? snapshot!.LoadActions().Where(candidate => selection!.HasEnabledSteps(candidate))
+            : [action];
+        if (await CheckLauncherRequirementsAsync(requirementActions, context, StepEnabled) is { } unmet) return unmet;
+        if (!Current()) return PackActionOncePolicy.Block("✗ 版本检查期间上下文已变化；动作批次已阻断。", PackActionOncePolicy.BlockReason.ContextChanged);
+        if (fromPack && !snapshot!.IsCurrent(context.PackRoot!))
+            return PackActionOncePolicy.Block("✗ 覆盖包内容已变化，未初始化 INI；请重新确认。", PackActionOncePolicy.BlockReason.ContextChanged);
+        try { GameLaunchIniPreparation.EnsurePackActionTarget(context.Entry, context.Host, [action], StepEnabled); }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Cannot prepare package ReShade.ini target");
+            return PackActionOncePolicy.Block("✗ 覆盖包 INI 初始化失败：" + ex.Message, PackActionOncePolicy.BlockReason.Failed);
+        }
         if (fromPack)
             return await PackActionOncePolicy.RunSnapshotAsync(action, snapshot!, context.PackRoot!, Current,
-                step => DispatchStepAsync(step, context), context.Report);
+                step => DispatchStepAsync(step, context), context.Report,
+                confirmPendingIniRetry: step => ConfirmPendingIniRetryAsync(step, context), isStepEnabled: StepEnabled);
         bool needsLedger = action.Steps.Any(step => PackActionOncePolicy.RequiresOnce(fromPack, step));
         PackOnceLedger.Session? ledger = null;
         try
@@ -115,9 +144,27 @@ public static class LauncherActionRunner
         finally { ledger?.Dispose(); }
     }
 
+    private static async Task<bool> ConfirmPendingIniRetryAsync(PackActionStep step, LauncherActionContext context)
+    {
+        if (!context.Interactive || context.XamlRoot is null || !PackIniAction.IsIniAction(step)) return false;
+        string target = PackIniAction.ResolveTarget(step, context.Entry);
+        var dialog = new ContentDialog
+        {
+            XamlRoot = context.XamlRoot,
+            Title = "重试未完成的 INI 配置？",
+            Content = $"上次这个配置步骤未完成：\n{target}\n\n"
+                + "重试会按覆盖包写入此步骤指定的键，保留其他设置和已完成动作。缺少 ReShade.ini 时将自动生成。",
+            PrimaryButtonText = "重试此 INI 步骤",
+            CloseButtonText = "暂不重试",
+            DefaultButton = ContentDialogButton.Close,
+        };
+        return await dialog.ShowAsync() == ContentDialogResult.Primary;
+    }
+
     private static async Task<string> DispatchStepAsync(PackActionStep step, LauncherActionContext context)
         => step.Action.Trim().ToLowerInvariant() switch
         {
+            "require_launcher_version" or "request_launcher_version" => CheckLauncherVersion(step),
             // ===== 插件 =====
             "set_addon" or "set_addons" => SetAddons(step, context),
 
@@ -136,12 +183,16 @@ public static class LauncherActionRunner
             "set_cmd_launch" => SetCmdLaunch(step, context),
             "set_cmd_args" => SetCmdArgs(step, context),
             "set_launch_option" => SetLaunchOption(step, context),
+            "reset_launch_options" => ResetLaunchOptions(context),
 
             // ===== OptiScaler / 模块 / XXMI =====
             "set_opt" or "set_optiscaler" => SetOptiScaler(step, context),
             "set_opt_build" or "set_optiscaler_build" or "select_opt_build" => SetOptiScalerBuild(step, context),
+            "set_opt_nr" or "set_optiscaler_nr" => await SetOptNrAsync(step, context),
             "set_module" => SetModule(step, context),
             "import_opt_config" => ImportOptConfig(step, context),
+            "import_opt_config_with_asi" => ImportOptConfigWithAsi(step, context),
+            "install_opt_filters" => await InstallOptFiltersAsync(step, context),
             "update_opt_config" => UpdateOptConfig(step, context),
             "set_opt_config" or "apply_opt_config" or "select_opt_config" => SetOptConfig(step, context),
             "set_opt_dll" => SetOptDll(step, context),
@@ -152,8 +203,9 @@ public static class LauncherActionRunner
             "set_inject_delay" => SetInjectDelay(step, context),
             "set_game_setting" => SetGameSetting(step, context),
             "set_window_mode" or "force_window_mode" => SetWindowMode(step, context),
-            "override_files" => OverrideFiles(step, context),
-            "import_shader" => ImportShader(step, context),
+            "override_files" => await Task.Run(() => OverrideFiles(step, context)),
+            "copy_file" or "place_file" => await PlaceFileAsync(step, context),
+            "import_shader" => await Task.Run(() => ImportShader(step, context)),
             "set_shader" => SetShader(step, context),
             "delete_shader" => DeleteShader(step, context),
             "run_compat_check" => await RunCompatCheckAsync(step, context),
@@ -164,6 +216,8 @@ public static class LauncherActionRunner
             "stop_game" or "close_game" or "kill_game" or "stopgame" => await StopGameAsync(context),
             "wait" or "sleep" or "delay" => await WaitAsync(step),
             "click_game" or "click_window" => await ClickGameAsync(step, context),
+            "capture_game" => await CaptureGameAsync(step, context),
+            "activate_game" => await ActivateGameAsync(step, context),
             "press_key" or "send_key" => await PressGameKeyAsync(step, context),
             "test_game" or "launch_wait_stop" or "self_test" => await TestGameAsync(step, context),
             "test_map" or "map_test" => await TestMapAsync(step, context),
@@ -330,45 +384,71 @@ public static class LauncherActionRunner
     }
 
     /// <summary>
-    /// click_game：把游戏窗口激活后点击客户区。x/y 默认是归一化坐标，便于不同分辨率的登录按钮自动化。
-    /// 传入 x/y 大于 1 时按客户区像素解释。
+    /// activate_game：仅显式精确身份 CLI，请求 Windows 前台激活；不发送输入。
     /// </summary>
+    private static async Task<string> ActivateGameAsync(PackActionStep step, LauncherActionContext context)
+    {
+        if (!context.IsValidatedActivationCli || !AppConfig.IsAdmin || context.PackRoot is not null
+            || context.GameBiz is not { } biz || biz.Value != GameBiz.hk4e_cn
+            || !string.Equals(step.Action, "activate_game", StringComparison.OrdinalIgnoreCase))
+            return "✗ activate_game 只允许已提权的 hk4e_cn 单步 CLI 调用";
+        try
+        {
+            var request = ExactGameActivationRequest.Parse(step.Raw);
+            GameEntry? entry = GameCatalog.GetOrCreate(GameCatalog.CreateService(), context.GameId);
+            string result = await ExactGameActivation.ExecuteAsync(request, entry?.ExePath ?? string.Empty);
+            _logger.LogInformation("{Result}", result);
+            return result;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "activate_game rejected or denied by Windows");
+            return "✗ activate_game 被拒绝：" + ex.Message;
+        }
+    }
+
+    private static async Task<string> CaptureGameAsync(PackActionStep step, LauncherActionContext context)
+    {
+        if (!context.IsValidatedCaptureCli || context.PackRoot is not null
+            || context.GameBiz is not { } biz || biz.Value != GameBiz.hk4e_cn
+            || !string.Equals(step.Action, "capture_game", StringComparison.OrdinalIgnoreCase))
+            return "✗ capture_game 只允许 hk4e_cn 单步 CLI 调用";
+        try
+        {
+            ExactGameCaptureRequest request = ExactGameCaptureRequest.Parse(step.Raw);
+            GameEntry? entry = GameCatalog.GetOrCreate(GameCatalog.CreateService(), context.GameId);
+            var result = await ExactGameCapture.ExecuteAsync(request, entry?.ExePath ?? string.Empty,
+                GameSessionLogCollector.CliCaptureDirectory(request.Pid, request.CreationFileTime), ExactGameFrameCapture.CapturePngAsync);
+            _logger.LogInformation("capture_game pid={Pid} filetime={FileTime} path={Path} size={Width}x{Height} sha256={Sha256}",
+                request.Pid, request.CreationFileTime, result.Path, result.Width, result.Height, result.Sha256);
+            return $"capture_game: pid={request.Pid} filetime={request.CreationFileTime} png={result.Path} size={result.Width}x{result.Height} sha256={result.Sha256}";
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "capture_game rejected or failed");
+            return "✗ capture_game 被拒绝：" + ex.Message;
+        }
+    }
+
     private static async Task<string> ClickGameAsync(PackActionStep step, LauncherActionContext context)
     {
-        GameId? gameId = ResolveGameId(context);
-        if (gameId is null)
-            return "✗ click_game 需要先指定游戏（--biz xxx）";
-
-        Process? process = await AppConfig.GetService<GameLauncherService>().GetGameProcessAsync(gameId);
-        if (process is null || process.HasExited || process.MainWindowHandle == nint.Zero)
-            return "✗ 游戏窗口不存在";
-
-        process.Refresh();
-        nint hwnd = process.MainWindowHandle;
-        var activation = await ActivateGameWindowAsync(hwnd);
-        if (!activation.Ok)
-            return "✗ " + activation.Error;
-        if (!GetClientRect(hwnd, out NativeRect rect) || rect.Right <= rect.Left || rect.Bottom <= rect.Top)
-            return "✗ 无法读取游戏客户区";
-
-        double xValue = step.GetNumber("x") ?? 0.5;
-        double yValue = step.GetNumber("y") ?? 0.92;
-        int clientX = xValue > 1.0 ? (int)Math.Round(xValue) : (int)Math.Round((rect.Right - rect.Left) * xValue);
-        int clientY = yValue > 1.0 ? (int)Math.Round(yValue) : (int)Math.Round((rect.Bottom - rect.Top) * yValue);
-        clientX = Math.Clamp(clientX, 0, rect.Right - rect.Left - 1);
-        clientY = Math.Clamp(clientY, 0, rect.Bottom - rect.Top - 1);
-        var point = new NativePoint { X = clientX, Y = clientY };
-        if (!ClientToScreen(hwnd, ref point))
-            return "✗ 无法转换游戏坐标";
-
-        SetCursorPos(point.X, point.Y);
-        bool down = SendMouseButton(MouseLeftDown);
-        await Task.Delay(60);
-        bool up = SendMouseButton(MouseLeftUp);
-        await Task.Delay(250);
-        if (!down || !up)
-            return $"✗ 鼠标注入失败 win32={Marshal.GetLastWin32Error()}";
-        return $"已点击游戏窗口（{clientX},{clientY}）";
+        if (!context.IsValidatedClickCli || !AppConfig.IsAdmin || context.PackRoot is not null
+            || context.GameBiz is not { } biz || biz.Value != GameBiz.hk4e_cn
+            || !string.Equals(step.Action, "click_game", StringComparison.OrdinalIgnoreCase))
+            return "✗ click_game 只允许已提权的 hk4e_cn 单步 CLI 调用";
+        try
+        {
+            ExactGameClickRequest request = ExactGameClickRequest.Parse(step.Raw);
+            GameEntry? entry = GameCatalog.GetOrCreate(GameCatalog.CreateService(), context.GameId);
+            string result = ExactGameClick.Execute(request, entry?.ExePath ?? string.Empty);
+            _logger.LogInformation("{Result}", result);
+            return result;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "click_game rejected: pid/creation/window/coordinate validation failed");
+            return "✗ click_game 被拒绝：" + ex.Message;
+        }
     }
 
 
@@ -491,292 +571,43 @@ public static class LauncherActionRunner
         return $"{launched}；{clicked}；{pressed}；已等待 {postSeconds:0.###} s；{stopped}";
     }
 
-    /// <summary>wait / sleep / delay：按毫秒或秒暂停后续动作，供 CLI 自动测试使用。</summary>
-    private static async Task<string> WaitAsync(PackActionStep step, double? defaultMilliseconds = null)
+    private static PackLocalActionExecutor.Context LocalContext(LauncherActionContext context, bool preparePlugins = false) => new()
     {
-        double? milliseconds = step.GetNumber("milliseconds")
-            ?? step.GetNumber("ms")
-            ?? step.GetNumber("duration_ms");
-        if (milliseconds is null && step.GetNumber("seconds") is { } seconds)
-        {
-            milliseconds = seconds * 1000.0;
-        }
+        Entry = context.Entry, Host = context.Host, Plugins = context.Plugins
+            ?? (preparePlugins && context.Entry is not null ? GamePluginServiceFactory.Create(context.Entry, context.Host) : null),
+        PackRoot = context.PackRoot, LauncherDirectory = AppContext.BaseDirectory,
+        LauncherVersion = AppConfig.AppVersion,
+    };
 
-        milliseconds ??= defaultMilliseconds;
-        if (milliseconds is null)
-        {
-            return "✗ wait 需要 milliseconds/ms/duration_ms 或 seconds 参数";
-        }
+    private static Task<string> WaitAsync(PackActionStep step, double? defaultMilliseconds = null)
+        => PackLocalActionExecutor.WaitAsync(step, defaultMilliseconds);
 
-        if (!double.IsFinite(milliseconds.Value) || milliseconds.Value < 0 || milliseconds.Value > 3_600_000)
-        {
-            return "✗ wait 时间必须在 0 到 3600000 毫秒之间";
-        }
-
-        int delay = (int)Math.Round(milliseconds.Value, MidpointRounding.AwayFromZero);
-        await Task.Delay(delay);
-        return $"已等待 {delay} ms";
-    }
-
-    // ==================== 插件 ====================
-
-    /// <summary>set_addon(s)：开关插件。files 缺省 / 空 = 全部插件（「关闭全部插件」就是这个）。</summary>
     private static string SetAddons(PackActionStep step, LauncherActionContext context)
-    {
-        bool? enabled = step.GetBool("enabled");
-        if (enabled is null)
-        {
-            return "✗ set_addons 缺 enabled 参数";
-        }
-
-        if (context.Plugins is null)
-        {
-            return "✗ 这个游戏还没有 ReShade.ini，插件开关不可用";
-        }
-
-        List<string> files = step.GetStringList("files");
-        List<GameAddonState> addons = context.Plugins.GetAddons();
-        List<GameAddonState> targets = files.Count == 0
-            ? addons
-            : addons.Where(a => files.Any(f =>
-                string.Equals(a.FileName, f, StringComparison.OrdinalIgnoreCase))).ToList();
-
-        if (targets.Count == 0)
-        {
-            return $"✗ 没有匹配到插件（files={string.Join(",", files)}）";
-        }
-
-        int ok = 0;
-        foreach (GameAddonState addon in targets)
-        {
-            if (context.Plugins.SetAddonEnabled(addon.FileName, enabled.Value))
-            {
-                ok++;
-            }
-        }
-
-        if (ok != targets.Count)
-            return $"✗ {(enabled.Value ? "启用" : "禁用")}插件未全部完成 {ok}/{targets.Count}；下次启动重试";
-
-        return $"{(enabled.Value ? "启用" : "禁用")}插件 {ok}/{targets.Count}"
-               + (files.Count == 0 ? "（全部）" : string.Empty);
-    }
-
-    // ==================== 预设 ====================
+        => PackLocalActionExecutor.SetAddons(step, LocalContext(context, preparePlugins: true));
 
     private static string ImportPreset(PackActionStep step, LauncherActionContext context)
-    {
-        string? addonDir = context.Plugins?.AddonDirectory
-                           ?? context.Host?.AddonsPath;
-        if (string.IsNullOrWhiteSpace(addonDir))
-        {
-            return "✗ 没有插件目录，导不了预设";
-        }
+        => PackLocalActionExecutor.ImportPreset(step, LocalContext(context));
 
-        string? shareCode = step.GetString("shareCode") ?? step.GetString("code");
-        if (!string.IsNullOrWhiteSpace(shareCode))
-        {
-            string? target = Dlss5PresetLibrary.ImportShareCode(addonDir, shareCode, step.GetString("name"));
-            return target is null ? "✗ 分享码解不开" : "已导入分享码 → " + Path.GetFileName(target);
-        }
-
-        // 包内文件（presets\ 下的相对路径）
-        string? file = step.GetString("file");
-        if (string.IsNullOrWhiteSpace(file))
-        {
-            return "✗ import_preset 需要 shareCode 或 file 参数";
-        }
-
-        string? source = ResolvePackFile(context, file!);
-        if (source is null)
-        {
-            return $"✗ 包里找不到 {file}";
-        }
-
-        string? imported = Dlss5PresetLibrary.ImportFile(addonDir, source);
-        return imported is null ? "✗ 预设导入失败" : "已导入预设 → " + Path.GetFileName(imported);
-    }
-
-    /// <summary>apply_preset：把 DLSS5-Presets 里的一个预设设成这个游戏的当前 ReShade 预设</summary>
     private static string ApplyPreset(PackActionStep step, LauncherActionContext context)
-    {
-        string? name = step.GetString("name") ?? step.GetString("file");
-        if (string.IsNullOrWhiteSpace(name))
-        {
-            return "✗ apply_preset 需要 name 参数";
-        }
+        => PackLocalActionExecutor.ApplyPreset(step, LocalContext(context));
 
-        if (context.Entry?.ReShadeIniPath is not { } ini || !File.Exists(ini))
-        {
-            return "✗ 这个游戏还没有 ReShade.ini";
-        }
-
-        string? addonDir = context.Plugins?.AddonDirectory
-                           ?? ReShadeProfile.Load(ini).ResolveAddonDirectory();
-        if (string.IsNullOrWhiteSpace(addonDir))
-        {
-            return "✗ 找不到插件目录";
-        }
-
-        // 先认 DLSS5-Presets（各级子目录），再认 Addons 顶层，最后认包内文件
-        string presetFolder = Path.Combine(addonDir, Dlss5PresetLibrary.PresetFolderName);
-        string? preset = Directory.Exists(presetFolder)
-            ? Directory.EnumerateFiles(presetFolder, "*.ini", SearchOption.AllDirectories)
-                .FirstOrDefault(f => string.Equals(Path.GetFileName(f), name, StringComparison.OrdinalIgnoreCase))
-            : null;
-        preset ??= Directory.EnumerateFiles(addonDir, "*.ini", SearchOption.TopDirectoryOnly)
-            .FirstOrDefault(f => string.Equals(Path.GetFileName(f), name, StringComparison.OrdinalIgnoreCase));
-        preset ??= ResolvePackFile(context, name!);
-
-        if (preset is null)
-        {
-            return $"✗ 找不到预设 {name}";
-        }
-
-        try
-        {
-            ReShadeProfile profile = ReShadeProfile.Load(ini);
-            profile.SetValue("GENERAL", "PresetPath", preset);
-            profile.Save();
-            return "当前预设 → " + Path.GetFileName(preset);
-        }
-        catch (Exception ex)
-        {
-            return "✗ 写 PresetPath 失败：" + ex.Message;
-        }
-    }
-
-    // ==================== ini ====================
-
-    /// <summary>clear_game_ini：删掉游戏目录的 ReShade.ini / ReShade2.ini（下次启动按模板 + 覆盖包重建）</summary>
     private static string ClearGameIni(LauncherActionContext context)
-    {
-        if (context.Entry?.ReShadeIniPath is not { } ini)
-        {
-            return "✗ 不知道这个游戏目录在哪";
-        }
+        => PackLocalActionExecutor.ClearGameIni(LocalContext(context));
 
-        int deleted = 0;
-        foreach (string file in new[]
-        {
-            ini,
-            Path.Combine(Path.GetDirectoryName(Path.GetFullPath(ini))!, GameIniBootstrap.SecondaryIniFileName),
-        })
-        {
-            try
-            {
-                if (File.Exists(file))
-                {
-                    File.Delete(file);
-                    deleted++;
-                }
-            }
-            catch
-            {
-                // 占用中就跳过
-            }
-        }
-
-        return deleted > 0 ? $"已删除 {deleted} 份游戏 ini" : "游戏 ini 本来就不在";
-    }
-
-    /// <summary>
-    /// set_ini_keys：把任意节/键写进 ini（默认游戏 ReShade.ini；file= 可指游戏目录内的其它 ini，
-    /// 相对路径）。set = { "节": { "键": "值" } }，remove = { "节": ["键"] }。
-    /// once=true 时整个步骤只执行一次 —— 按步骤内容哈希在包根 .hysx_once.json 记账，
-    /// 改包里的步骤内容会自动重新执行。导入覆盖包后"改一次 ini 就放手"靠它。
-    /// </summary>
     private static string SetIniKeys(PackActionStep step, LauncherActionContext context)
-    {
-        string? iniPath;
-        if (step.GetString("file") is { Length: > 0 } file)
-        {
-            string? gameDir = context.Entry?.GameDirectory;
-            if (string.IsNullOrWhiteSpace(gameDir))
-            {
-                return "✗ set_ini_keys：没有当前游戏目录";
-            }
+        => PackLocalActionExecutor.SetIniKeys(step, LocalContext(context));
 
-            iniPath = Path.GetFullPath(Path.Combine(gameDir, file));
-        }
-        else
-        {
-            iniPath = context.Entry?.ReShadeIniPath;
-        }
+    private static string OverrideFiles(PackActionStep step, LauncherActionContext context)
+        => PackLocalActionExecutor.OverrideFiles(step, LocalContext(context));
 
-        if (string.IsNullOrWhiteSpace(iniPath) || !File.Exists(iniPath))
-        {
-            return "✗ set_ini_keys：找不到目标 ini（游戏要先启动过一次生成 ReShade.ini）";
-        }
+    private static string ImportShader(PackActionStep step, LauncherActionContext context)
+        => PackLocalActionExecutor.ImportShader(step, LocalContext(context));
 
-        var config = new GamePackIniConfig();
-        int setCount = 0, removeCount = 0;
+    private static string SetShader(PackActionStep step, LauncherActionContext context)
+        => PackLocalActionExecutor.SetShader(step, LocalContext(context));
 
-        if (step.Raw.ValueKind == JsonValueKind.Object
-            && step.Raw.TryGetProperty("set", out JsonElement set) && set.ValueKind == JsonValueKind.Object)
-        {
-            foreach (JsonProperty section in set.EnumerateObject())
-            {
-                if (section.Value.ValueKind != JsonValueKind.Object)
-                {
-                    continue;
-                }
-
-                if (!config.Set.TryGetValue(section.Name, out Dictionary<string, string>? pairs))
-                {
-                    pairs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                }
-
-                foreach (JsonProperty key in section.Value.EnumerateObject())
-                {
-                    pairs[key.Name] = key.Value.ValueKind == JsonValueKind.String
-                        ? key.Value.GetString() ?? string.Empty
-                        : key.Value.ToString();
-                    setCount++;
-                }
-
-                config.Set[section.Name] = pairs;
-            }
-        }
-
-        if (step.Raw.ValueKind == JsonValueKind.Object
-            && step.Raw.TryGetProperty("remove", out JsonElement remove) && remove.ValueKind == JsonValueKind.Object)
-        {
-            foreach (JsonProperty section in remove.EnumerateObject())
-            {
-                if (section.Value.ValueKind != JsonValueKind.Array)
-                {
-                    continue;
-                }
-
-                if (!config.Remove.TryGetValue(section.Name, out List<string>? keys))
-                {
-                    keys = [];
-                }
-
-                foreach (JsonElement key in section.Value.EnumerateArray())
-                {
-                    if (key.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(key.GetString()))
-                    {
-                        keys.Add(key.GetString()!);
-                        removeCount++;
-                    }
-                }
-
-                config.Remove[section.Name] = keys;
-            }
-        }
-
-        if (config.IsEmpty)
-        {
-            return "✗ set_ini_keys：没有 set / remove 内容";
-        }
-
-        bool changed = config.Apply(iniPath);
-
-        return $"已写入 {Path.GetFileName(iniPath)}：set {setCount} 键 / remove {removeCount} 键"
-               + (changed ? string.Empty : "（值相同，无改动）");
-    }
+    private static string DeleteShader(PackActionStep step, LauncherActionContext context)
+        => PackLocalActionExecutor.DeleteShader(step, LocalContext(context));
 
     // ==================== 启动选项 ====================
 
@@ -1022,89 +853,6 @@ public static class LauncherActionRunner
         }
 
         return $"模块 {moduleId} = {(enabled ? "开" : "关")}";
-    }
-
-    /// <summary>import_opt_config：把包里的 ini 存成 OptiScaler 配置（OptiScalerPresets）</summary>
-    private static string ImportOptConfig(PackActionStep step, LauncherActionContext context)
-    {
-        string? file = step.GetString("file");
-        if (string.IsNullOrWhiteSpace(file))
-        {
-            return "✗ import_opt_config 需要 file 参数";
-        }
-
-        string? source = ResolvePackFile(context, file!);
-        if (source is null)
-        {
-            return $"✗ 包里找不到 {file}";
-        }
-
-        string name = step.GetString("name") ?? Path.GetFileNameWithoutExtension(file!);
-        return OptiScalerPresets.ImportFile(source, name)
-            ? "已导入 OptiScaler 配置：" + name
-            : "✗ 配置导入失败（重名 / 读不了 / 写不进配置目录）";
-    }
-
-    /// <summary>update_opt_config：把当前游戏生效的那份 OptiScaler 配置回抓成预设（CaptureFromBuild）</summary>
-    private static string UpdateOptConfig(PackActionStep step, LauncherActionContext context)
-    {
-        string? name = step.GetString("name");
-        if (string.IsNullOrWhiteSpace(name))
-        {
-            return "✗ update_opt_config 需要 name 参数（存成哪个配置名）";
-        }
-
-        string? dll = AppConfig.GetSelectedOptiScalerDll(context.GameId);
-        string? buildDir = dll is null ? null : Path.GetDirectoryName(Path.GetFullPath(dll));
-        if (string.IsNullOrWhiteSpace(buildDir) || !Directory.Exists(buildDir))
-        {
-            return "✗ 这个游戏没选 OptiScaler 构建";
-        }
-
-        return OptiScalerPresets.CaptureFromBuild(buildDir, name!)
-            ? "已把当前配置回抓为：" + name
-            : "✗ 回抓失败（构建目录读不了）";
-    }
-
-    /// <summary>
-    /// set_opt_config：把一份已导入的 OptiScaler 配置选成当前游戏生效的配置 ——
-    /// 等于 OptiScaler 页下拉里手动选它：记选择（opti_preset_&lt;游戏&gt;_&lt;构建&gt; + follow 键）、
-    /// 写 profiles\&lt;游戏&gt;.ini 并激活成主 ini。要在 set_opt_build 和 import_opt_config 之后跑。
-    /// </summary>
-    private static string SetOptConfig(PackActionStep step, LauncherActionContext context)
-    {
-        string? name = step.GetString("name") ?? step.GetString("preset");
-        if (string.IsNullOrWhiteSpace(name))
-        {
-            return "✗ set_opt_config 需要 name 参数";
-        }
-
-        if (context.GameId is not { } gameId)
-        {
-            return "✗ set_opt_config：没有当前游戏";
-        }
-
-        string? buildId = AppConfig.GetSelectedOptiScalerId(gameId);
-        if (string.IsNullOrWhiteSpace(buildId))
-        {
-            return "✗ 这个游戏还没选 OptiScaler 构建（先跑 set_opt_build）";
-        }
-
-        string? dll = AppConfig.GetSelectedOptiScalerDll(gameId);
-        string? buildDir = dll is null ? null : Path.GetDirectoryName(Path.GetFullPath(dll));
-        if (string.IsNullOrWhiteSpace(buildDir) || !Directory.Exists(buildDir))
-        {
-            return "✗ OptiScaler 构建目录不存在：" + buildId;
-        }
-
-        string gameKey = gameId.GameBiz.ToString();
-        // 与 OptiScalerPage.PresetKey 同规则：opti_preset_<游戏>_<构建id>
-        AppConfig.SetValue(name, $"opti_preset_{gameKey}_{buildId}");
-        AppConfig.SetValue(name, OptiScalerPresets.FollowKey(gameKey));
-
-        return OptiScalerPresets.Apply(buildDir, gameKey, name!)
-            ? $"OptiScaler 配置 → {name}（已写入 profiles 并激活）"
-            : $"✗ 套用配置失败（presets 目录里没有 {name}.ini？）";
     }
 
     /// <summary>set_opt_dll：改 OptiScaler 注入 dll 的名字（默认 OptiScaler.dll → 复制成 &lt;名字&gt;.dll 再注）</summary>
@@ -1385,224 +1133,6 @@ public static class LauncherActionRunner
         return $"窗口模式 → {value.Trim().ToLowerInvariant()}（registry 全屏标志 + 无边框启动参数已更新）";
     }
 
-    /// <summary>override_files：把包里的目录覆盖到目标。target = game（游戏目录）| launcher（启动器目录）。</summary>
-    private static string OverrideFiles(PackActionStep step, LauncherActionContext context)
-    {
-        string target = (step.GetString("target") ?? "game").Trim().ToLowerInvariant();
-        string folder = step.GetString("folder") ?? (target == "launcher"
-            ? GameAddonPackUserContent.LauncherFilesFolderName
-            : GameAddonPackUserContent.GameFilesFolderName);
-
-        string? targetRoot = target switch
-        {
-            "game" => context.Entry?.GameDirectory,
-            "launcher" => AppContext.BaseDirectory,
-            _ => null,
-        };
-        if (string.IsNullOrWhiteSpace(targetRoot))
-        {
-            return $"✗ 不知道{(target == "launcher" ? "启动器" : "游戏")}目录在哪";
-        }
-
-        string source = context.PackRoot is null ? string.Empty : Path.Combine(context.PackRoot, folder);
-        int expected = Directory.Exists(source)
-            ? Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories).Count() : 0;
-        int copied = GameAddonPackUserContent.OverlayFiles(context.PackRoot, folder, targetRoot);
-        if (copied != expected)
-            return $"✗ 覆盖文件可能部分完成（{copied}/{expected}）；once 保留 pending，禁止自动重试。";
-        return copied > 0 ? $"已覆盖 {copied} 个文件到{target switch { "game" => "游戏", "launcher" => "启动器", _ => target }}目录"
-            : "✗ 没有可覆盖的文件（包里没有 " + folder + "\\）";
-    }
-
-    // ==================== ReShade 滤镜 ====================
-
-    private static string HostShadersDirectory(LauncherActionContext context)
-        => context.Host is { } host ? Path.Combine(host.RootPath, "reshade-shaders") : string.Empty;
-
-    /// <summary>import_shader：把包里的 .fx 复制进宿主 reshade-shaders 目录（EffectSearchPaths 指的那里）</summary>
-    private static string ImportShader(PackActionStep step, LauncherActionContext context)
-    {
-        string? file = step.GetString("file");
-        if (string.IsNullOrWhiteSpace(file))
-        {
-            return "✗ import_shader 需要 file 参数";
-        }
-
-        string? source = ResolvePackFile(context, file!);
-        string shaders = HostShadersDirectory(context);
-        if (source is null || shaders.Length == 0)
-        {
-            return source is null ? $"✗ 包里找不到 {file}" : "✗ 没有 HoYoShade 宿主";
-        }
-
-        try
-        {
-            string target = Path.Combine(shaders, Path.GetFileName(source));
-            Directory.CreateDirectory(shaders);
-            File.Copy(source, target, overwrite: true);
-            return "已导入滤镜：" + Path.GetFileName(target);
-        }
-        catch (Exception ex)
-        {
-            return "✗ 滤镜导入失败：" + ex.Message;
-        }
-    }
-
-    /// <summary>set_shader：开关当前 ReShade 预设里的 technique（"Name@file.fx" 或裸 technique 名）</summary>
-    private static string SetShader(PackActionStep step, LauncherActionContext context)
-    {
-        string? name = step.GetString("name") ?? step.GetString("technique");
-        if (string.IsNullOrWhiteSpace(name) || step.GetBool("enabled") is not { } enabled)
-        {
-            return "✗ set_shader 需要 name 和 enabled 参数";
-        }
-
-        if (context.Entry?.ReShadeIniPath is not { } ini || !File.Exists(ini))
-        {
-            return "✗ 这个游戏还没有 ReShade.ini";
-        }
-
-        string? presetPath = ReShadeProfile.Load(ini).ResolvePresetPath();
-        if (presetPath is null || !File.Exists(presetPath))
-        {
-            return "✗ 当前预设不存在（先在游戏里 / 预设管理里选好预设）";
-        }
-
-        try
-        {
-            IniDocument preset = IniDocument.Load(presetPath);
-            bool changed = enabled ? EnableTechnique(preset, name!) : DisableTechnique(preset, name!);
-            if (changed)
-            {
-                preset.Save(presetPath);
-            }
-
-            return $"{(changed ? "已" : "本来就在目标状态，")}{(enabled ? "开启" : "关闭")} technique {name}";
-        }
-        catch (Exception ex)
-        {
-            return "✗ 写预设失败：" + ex.Message;
-        }
-    }
-
-    /// <summary>delete_shader：删掉宿主 reshade-shaders 里的 .fx，并从当前预设摘掉它的 technique</summary>
-    private static string DeleteShader(PackActionStep step, LauncherActionContext context)
-    {
-        string? name = step.GetString("name") ?? step.GetString("file");
-        if (string.IsNullOrWhiteSpace(name))
-        {
-            return "✗ delete_shader 需要 name 参数（.fx 文件名）";
-        }
-
-        string fxName = name!.EndsWith(".fx", StringComparison.OrdinalIgnoreCase) ? name! : name! + ".fx";
-        int deleted = 0, failed = 0;
-        string shaders = HostShadersDirectory(context);
-        if (shaders.Length > 0 && Directory.Exists(shaders))
-        {
-            foreach (string file in Directory.EnumerateFiles(shaders, fxName, SearchOption.TopDirectoryOnly))
-            {
-                try
-                {
-                    File.Delete(file);
-                    deleted++;
-                }
-                catch
-                {
-                    failed++;
-                }
-            }
-        }
-
-        // 预设里的 technique 一并摘掉（按 @文件名 认）
-        string presetNote = string.Empty;
-        if (context.Entry?.ReShadeIniPath is { } ini && File.Exists(ini))
-        {
-            string? presetPath = ReShadeProfile.Load(ini).ResolvePresetPath();
-            if (presetPath is not null && File.Exists(presetPath))
-            {
-                try
-                {
-                    IniDocument preset = IniDocument.Load(presetPath);
-                    List<string> all = SplitList(preset.GetValue(IniDocument.RootSection, "Techniques"));
-                    List<string> kept = [.. all.Where(e => !MatchesEffectFile(e, fxName))];
-                    if (kept.Count != all.Count)
-                    {
-                        preset.SetValue(IniDocument.RootSection, "Techniques", string.Join(',', kept));
-                        preset.Save(presetPath);
-                        presetNote = "，预设里的 technique 已摘";
-                    }
-                }
-                catch
-                {
-                    failed++;
-                }
-            }
-        }
-
-        return failed > 0 ? $"✗ 删除滤镜可能部分完成（已删除 {deleted}，失败 {failed}）；禁止自动重试。"
-            : deleted > 0 ? $"已删除滤镜 {fxName}{presetNote}" : $"✗ reshade-shaders 里没有 {fxName}";
-    }
-
-    private static bool EnableTechnique(IniDocument preset, string technique)
-    {
-        bool changed = false;
-        List<string> techniques = SplitList(preset.GetValue(IniDocument.RootSection, "Techniques"));
-        if (!techniques.Any(e => EntryMatches(e, technique)))
-        {
-            techniques.Add(technique);
-            preset.SetValue(IniDocument.RootSection, "Techniques", string.Join(',', techniques));
-            changed = true;
-        }
-
-        List<string> sorting = SplitList(preset.GetValue(IniDocument.RootSection, "TechniqueSorting"));
-        if (!sorting.Any(e => EntryMatches(e, technique)))
-        {
-            sorting.Add(technique);
-            preset.SetValue(IniDocument.RootSection, "TechniqueSorting", string.Join(',', sorting));
-            changed = true;
-        }
-
-        return changed;
-    }
-
-    private static bool DisableTechnique(IniDocument preset, string technique)
-    {
-        string? raw = preset.GetValue(IniDocument.RootSection, "Techniques");
-        if (raw is null)
-        {
-            return false;
-        }
-
-        List<string> all = SplitList(raw);
-        List<string> kept = [.. all.Where(e => !EntryMatches(e, technique))];
-        if (kept.Count == all.Count)
-        {
-            return false;
-        }
-
-        preset.SetValue(IniDocument.RootSection, "Techniques", string.Join(',', kept));
-        return true;
-    }
-
-    /// <summary>technique 条目匹配：全等、或用户给的名字是条目 @ 前缀部分 / 条目 @ 后面的 .fx 文件名</summary>
-    private static bool EntryMatches(string entry, string name)
-    {
-        string trimmed = entry.Trim();
-        return string.Equals(trimmed, name, StringComparison.OrdinalIgnoreCase)
-               || trimmed.StartsWith(name + "@", StringComparison.OrdinalIgnoreCase)
-               || MatchesEffectFile(trimmed, name);
-    }
-
-    private static bool MatchesEffectFile(string entry, string fxName)
-    {
-        int at = entry.LastIndexOf('@');
-        return at >= 0 && string.Equals(entry[(at + 1)..].Trim(), fxName, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static List<string> SplitList(string? raw) => string.IsNullOrWhiteSpace(raw)
-        ? []
-        : [.. raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)];
-
     // ==================== 兼容性检测 / 注册表加游戏 ====================
 
     /// <summary>run_compat_check：跑 DLSS5 兼容性检测。交互模式弹结果摘要；启动前自动跑只汇总到日志。</summary>
@@ -1750,28 +1280,8 @@ public static class LauncherActionRunner
 
     // ==================== 公共工具 ====================
 
-    /// <summary>包内文件解析：相对路径按包根找，绝对路径原样校验存在性</summary>
-    private static string? ResolvePackFile(LauncherActionContext context, string relativeOrAbsolute)
-    {
-        try
-        {
-            if (Path.IsPathFullyQualified(relativeOrAbsolute))
-            {
-                return File.Exists(relativeOrAbsolute) ? relativeOrAbsolute : null;
-            }
+    private static string? ResolvePackFile(LauncherActionContext context, string file)
+        => PackLocalActionExecutor.ResolvePackFile(LocalContext(context), file);
 
-            if (context.PackRoot is null)
-            {
-                return null;
-            }
-
-            string candidate = Path.GetFullPath(Path.Combine(context.PackRoot, relativeOrAbsolute));
-            return File.Exists(candidate) ? candidate : null;
-        }
-        catch
-        {
-            return null;
-        }
-    }
 }
 

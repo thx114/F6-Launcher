@@ -8,6 +8,7 @@ using HoYoShadeHub.Extensions.Models;
 using HoYoShadeHub.Extensions.ReShade;
 using HoYoShadeHub.Features.GameLauncher;
 using HoYoShadeHub.Features.Plugins;
+using HoYoShadeHub.Features.Screenshot;
 using HoYoShadeHub.Features.UrlProtocol;
 using HoYoShadeHub.RPC;
 using System;
@@ -26,6 +27,7 @@ namespace HoYoShadeHub;
 /// </summary>
 public static class Program
 {
+    internal static bool ResumingLightweight { get; private set; }
 
 
     /// <summary>提权副本标记：后面跟接力文件路径，输出经它回流到原控制台。</summary>
@@ -51,6 +53,10 @@ public static class Program
             Console.Error.WriteLine(ex.Message);
             return 1;
         }
+
+        // 收尾是独立的无界面任务，不能落入提权、单实例激活或 WinUI 启动。
+        int finishIndex = Array.IndexOf(args, "--finish-lightweight");
+        if (finishIndex >= 0) return FinishLightweightSession(args, finishIndex);
 
         // 多人/反作弊游戏后台守卫：只读轮询进程名，发现即暂停一切注入/解锁
         Features.GameLauncher.MultiplayerGameGuard.EnsureStarted();
@@ -126,6 +132,12 @@ public static class Program
             catch { }
         }
 
+        int resumeIndex = Array.IndexOf(args, "--resume-ui");
+        if (resumeIndex >= 0)
+        {
+            ResumingLightweight = true;
+            args = args.Where((_, i) => i != resumeIndex).ToArray();
+        }
         RemoteCatalogService.SeedFromBundle();
         RemoteCatalogService.ApplyDllFingerprints();
 
@@ -172,6 +184,24 @@ public static class Program
 
             if (args[0].ToLower() is "stopgame" or "killgame")
             {
+                try
+                {
+                    var expected = ExactStopCondition.Parse(args);
+                    if (expected is not null)
+                    {
+                        GameId? exactGame = GameId.FromGameBiz((GameBiz)config.GetValue<string>("biz"));
+                        if (exactGame is null) throw new ArgumentException("精确停止需要 --biz <游戏代码>。");
+                        if (!AppConfig.IsAdmin) return RelaunchElevatedWithRelay(args);
+                        var entry = GameCatalog.GetOrCreate(GameCatalog.CreateService(), exactGame);
+                        CliPrint(ExactProcessStop.StopAsync(expected, entry?.ExePath ?? string.Empty).GetAwaiter().GetResult());
+                        return 0;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    CliPrint("精确停止被拒绝：" + ex.Message, error: true);
+                    return 1;
+                }
                 // 结束游戏：就是跑一个 stop_game 步骤
                 return RunStepsJson(config.GetValue<string>("biz"), """{"steps":[{"action":"stop_game"}]}""", args);
             }
@@ -216,6 +246,8 @@ public static class Program
             return 0;
         }
 
+        // auto.json 的资格由快照/同意/批次账本决定；启动不再递归扫描或删除覆盖包动作。
+
         global::WinRT.ComWrappersSupport.InitializeComWrappers();
         global::Microsoft.UI.Xaml.Application.Start((p) =>
         {
@@ -224,6 +256,27 @@ public static class Program
             new App();
         });
         return 0;
+    }
+
+    private static int FinishLightweightSession(string[] args, int finishIndex)
+    {
+        try
+        {
+            AppConfig.EnsureLoggingInitialized();
+            if (finishIndex + 1 >= args.Length)
+                throw new ArgumentException("Missing lightweight session handoff path.");
+            var plan = System.Text.Json.JsonSerializer.Deserialize(File.ReadAllText(args[finishIndex + 1]),
+                F6Launcher.Background.BackgroundJson.Default.GameWatch)
+                ?? throw new InvalidDataException("Missing lightweight session plan.");
+            GameSessionLogCollector.FinishBackgroundSession(plan);
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Serilog.Log.Error(ex, "Finalize lightweight game session");
+            return 1;
+        }
+        finally { Serilog.Log.CloseAndFlush(); }
     }
 
     /// <summary>
@@ -345,13 +398,50 @@ public static class Program
             return 1;
         }
 
+        bool hasActivation = actions.Any(a => a.Steps.Any(s => s.Action.Equals("activate_game", StringComparison.OrdinalIgnoreCase)));
+        if (hasActivation)
+        {
+            try { _ = ExactGameActivationRequest.ValidateCliBatch(bizText, actions); }
+            catch (Exception ex)
+            {
+                Serilog.Log.Warning(ex, "activate_game CLI preflight rejected");
+                CliPrint("activate_game 参数拒绝：" + ex.Message, error: true);
+                return 1;
+            }
+        }
+        bool hasCapture = actions.Any(a => a.Steps.Any(s => s.Action.Equals("capture_game", StringComparison.OrdinalIgnoreCase)));
+        if (hasCapture)
+        {
+            try { _ = ExactGameCaptureRequest.ValidateCliBatch(bizText, actions); }
+            catch (Exception ex)
+            {
+                Serilog.Log.Warning(ex, "capture_game CLI preflight rejected");
+                CliPrint("capture_game 参数拒绝：" + ex.Message, error: true);
+                return 1;
+            }
+        }
+        bool hasClick = actions.Any(a => a.Steps.Any(s => s.Action.Equals("click_game", StringComparison.OrdinalIgnoreCase)
+            || s.Action.Equals("click_window", StringComparison.OrdinalIgnoreCase)));
+        if (hasClick)
+        {
+            try { _ = ExactGameClickRequest.ValidateCliBatch(bizText, actions); }
+            catch (Exception ex)
+            {
+                Serilog.Log.Warning(ex, "click_game CLI preflight rejected");
+                CliPrint("click_game 参数拒绝：" + ex.Message, error: true);
+                return 1;
+            }
+        }
+
         // 要碰游戏进程的步骤（启动/结束）必须提权跑：HoYoShade 注入器需要管理员才能把
         // ReShade 注进游戏（GUI 启动器本来就是提权的，CLI 从普通控制台跑不是 —— 注不进去，
         // 游戏起来没插件，2026-10-01 实测）。提权副本的输出经接力文件回流到本控制台。
         if (!AppConfig.IsAdmin && originalArgs is not null && actions.Any(a => a.Steps.Any(s =>
                 s.Action is "launch_game" or "launch" or "start_game"
                     or "stop_game" or "close_game" or "kill_game" or "stopgame"
-                    or "test_game" or "launch_wait_stop" or "self_test")))
+                    or "test_game" or "launch_wait_stop" or "self_test"
+                || s.Action.Equals("click_game", StringComparison.OrdinalIgnoreCase)
+                || s.Action.Equals("activate_game", StringComparison.OrdinalIgnoreCase))))
         {
             return RelaunchElevatedWithRelay(originalArgs);
         }
@@ -397,22 +487,55 @@ public static class Program
             PackRoot = null,
             XamlRoot = null,
             Interactive = false,
+            IsValidatedClickCli = hasClick,
+            IsValidatedCaptureCli = hasCapture,
+            IsValidatedActivationCli = hasActivation,
             Report = line => CliPrint("  " + line),
         };
 
         bool failed = false;
-        foreach (PackAutoAction action in actions)
+        ConsoleCancelEventHandler keepFpsOwner = (_, signal) =>
         {
-            CliPrint("== " + action.Name + " ==");
-            // CLI actions are explicit user commands, not actions loaded from a coverage pack.
-            // Pass the provenance explicitly; the once/consent policy must not treat an
-            // omitted value as a pack action and block launch before it reaches the pipeline.
-            string summary = LauncherActionRunner.RunAsync(action, context, isPackAction: false)
-                .ConfigureAwait(false).GetAwaiter().GetResult();
-            CliPrint(summary);
-            if (summary.Contains('✗'))
+            if (GameLaunchPipeline.HasActiveFpsSessions || FpsUnlocker.HasPendingRetirements)
+            {
+                signal.Cancel = true;
+                CliPrint("帧率解锁仍持有该游戏会话；请正常退出游戏后结束 CLI。", error: true);
+            }
+        };
+        Console.CancelKeyPress += keepFpsOwner;
+        try
+        {
+            foreach (PackAutoAction action in actions)
+            {
+                CliPrint("== " + action.Name + " ==");
+                // CLI commands carry their own consent; they are not coverage-pack actions.
+                string summary = LauncherActionRunner.RunAsync(action, context, isPackAction: false)
+                    .ConfigureAwait(false).GetAwaiter().GetResult();
+                CliPrint(summary);
+                if (summary.Contains('✗')) failed = true;
+            }
+        }
+        finally
+        {
+            // Returning Main would destroy the FPS target slot even when a remote reader remains alive.
+            // Drain after the batch so launch/wait/stop retains its existing sequential meaning.
+            try
+            {
+                if (GameLaunchPipeline.HasActiveFpsSessions)
+                    CliPrint("保持帧率解锁会话，等待对应游戏进程退出…");
+                GameLaunchPipeline.WaitForFpsSessionsAsync().ConfigureAwait(false).GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
             {
                 failed = true;
+                Serilog.Log.Error(ex, "CLI FPS session failed");
+                CliPrint("帧率解锁会话异常：" + ex.Message, error: true);
+            }
+            finally
+            {
+                // Failed/partial attachment may also have transferred live remote resources to retirement.
+                FpsUnlocker.DrainRetirementsAsync().ConfigureAwait(false).GetAwaiter().GetResult();
+                Console.CancelKeyPress -= keepFpsOwner;
             }
         }
 
@@ -480,13 +603,20 @@ public static class Program
     /// <summary>控制台输出一份、接力文件写一份（提权副本的双通道输出）。</summary>
     private static void CliPrint(string line, bool error = false)
     {
-        if (error)
+        try
         {
-            Console.Error.WriteLine(line);
+            if (error)
+            {
+                Console.Error.WriteLine(line);
+            }
+            else
+            {
+                Console.WriteLine(line);
+            }
         }
-        else
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
         {
-            Console.WriteLine(line);
+            // A closed output pipe must not bypass the FPS owner's exit drain.
         }
 
         string? relay = _relayFile;

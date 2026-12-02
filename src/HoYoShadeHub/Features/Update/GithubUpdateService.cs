@@ -40,14 +40,14 @@ public sealed class GithubVersionInfo
 /// **本 fork 自己的更新渠道**：直接从 GitHub Release 装便携包，也能装旧版本（= 退回）。
 ///
 /// <para>
-/// 官方渠道走 RPC 元数据（<see cref="UpdateService"/>）；这里走我们仓库的 Release。
-/// 资产固定叫 <c>HoYoShadeHub_Portable_&lt;版本&gt;_x64.zip</c>，解析复用 Extensions 里现成的
+/// 版本提示使用本分支元数据（<see cref="UpdateService"/>）；安装内容来自本分支的 Release。
+/// 资产固定叫 <c>F6Launcher_Portable_&lt;版本&gt;_x64.zip</c>，解析复用 Extensions 里现成的
 /// <see cref="GithubReleaseResolver"/>（releases.atom + expanded_assets HTML，不吃 API 限额）。
 /// </para>
 ///
 /// <para>
 /// 「安装」= 把 zip 解压到便携包根目录：会多出一个 <c>app-&lt;版本&gt;\</c> 目录并改写 <c>version.ini</c>，
-/// **旧版本目录原样留着** —— 所以退回就是再装一个旧版本（或者把 version.ini 指回去）。
+/// 新界面成功加载后，后台保留当前版、一个回退版和仍在运行的版本，回收其它旧目录。
 /// 装之前会把当前 version.ini 备份到 <c>&lt;用户数据目录&gt;\.hysx\update-backup\</c>。
 /// </para>
 /// </summary>
@@ -56,7 +56,7 @@ internal sealed class GithubUpdateService
     /// <summary>本 fork 的仓库</summary>
     public const string Repository = "thx114/HoYoShadeHub-DLSS5";
 
-    private const string AssetPattern = "HoYoShadeHub_Portable_*_x64.zip";
+    private const string AssetPattern = "F6Launcher_Portable_*_x64.zip";
 
     private readonly ILogger<GithubUpdateService> _logger = AppConfig.GetLogger<GithubUpdateService>();
 
@@ -95,6 +95,8 @@ internal sealed class GithubUpdateService
         {
             string normalized = NormalizeVersion(version.Tag);
             _ = NuGetVersion.TryParse(normalized, out NuGetVersion? parsed);
+            // Only releases with independent branding, licenses and service policy.
+            if (parsed is null || parsed < new NuGetVersion(1, 4, 8)) continue;
 
             string note = "比当前旧";
             if (parsed is null || current is null)
@@ -174,8 +176,9 @@ internal sealed class GithubUpdateService
         string? strip = null;
         List<string> leftovers = [];
 
-        await Task.Run(() =>
+        await Task.Run(async () =>
         {
+            using FileStream maintenance = await PortableUpdatePolicy.AcquireMaintenanceAsync(root, cancellationToken).ConfigureAwait(false);
             using ZipArchive archive = ZipFile.OpenRead(zipPath);
             strip = DetectWrapperPrefix(archive);
 
@@ -240,6 +243,9 @@ internal sealed class GithubUpdateService
                 throw new InvalidDataException("Update does not contain the executable selected by version.ini.");
             }
 
+            string activeDirectory = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
+            string nextDirectory = Path.GetDirectoryName(selectedExe)!;
+
             // Validate the entire package before touching payloads; switch the version only after all writes succeed.
             foreach ((ZipArchiveEntry entry, string target) in entries)
             {
@@ -251,7 +257,16 @@ internal sealed class GithubUpdateService
                     Directory.CreateDirectory(dir);
                 }
 
-                ExtractOver(entry, target, stamp, leftovers);
+                string? previous = null;
+                string relative = Path.GetRelativePath(nextDirectory, target);
+                if (HysxFileLink.IsRuntimeBinary(target) && !Path.IsPathRooted(relative)
+                    && relative != ".." && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+                {
+                    string possible = Path.Combine(activeDirectory, relative);
+                    if (File.Exists(possible))
+                        previous = PortableUpdatePolicy.GetArchiveTarget(root, Path.GetRelativePath(root, possible));
+                }
+                ExtractOver(entry, target, previous, stamp, leftovers);
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -270,32 +285,43 @@ internal sealed class GithubUpdateService
     }
 
     /// <summary>覆盖解压一个条目；旧文件被运行中的程序占用时，先改名让位再写（改已加载的 DLL/EXE 也允许）。</summary>
-    private static void ExtractOver(ZipArchiveEntry entry, string target, string stamp, List<string>? leftovers)
+    private static void ExtractOver(ZipArchiveEntry entry, string target, string? previous, string stamp, List<string> leftovers)
     {
+        string staged = target + "." + Guid.NewGuid().ToString("N") + ".pending";
         try
         {
-            entry.ExtractToFile(target, overwrite: true);
-            return;
-        }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
-        }
+            entry.ExtractToFile(staged, overwrite: false);
+            if (previous is not null && new FileInfo(previous).Length == entry.Length)
+            {
+                using var old = File.Open(previous, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+                byte[] oldHash = System.Security.Cryptography.SHA256.HashData(old);
+                byte[] newHash;
+                using (var next = File.OpenRead(staged)) newHash = System.Security.Cryptography.SHA256.HashData(next);
+                if (oldHash.AsSpan().SequenceEqual(newHash))
+                {
+                    if (string.Equals(previous, target, StringComparison.OrdinalIgnoreCase)) return;
+                    HysxFileLink.LinkRequired(previous, staged);
+                }
+            }
 
-        string backup = target + ".old-" + stamp + "-" + Guid.NewGuid().ToString("N");
-        File.Move(target, backup);
-        try
-        {
-            entry.ExtractToFile(target, overwrite: true);
-            leftovers?.Add(backup);
+            try { File.Move(staged, target, overwrite: true); }
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && File.Exists(target))
+            {
+                string backup = target + ".old-" + stamp + "-" + Guid.NewGuid().ToString("N");
+                File.Move(target, backup);
+                try
+                {
+                    File.Move(staged, target);
+                    leftovers.Add(backup);
+                }
+                catch
+                {
+                    File.Move(backup, target, overwrite: true);
+                    throw;
+                }
+            }
         }
-        catch
-        {
-            File.Move(backup, target, overwrite: true);
-            throw;
-        }
+        finally { if (File.Exists(staged)) File.Delete(staged); }
     }
 
     /// <summary>

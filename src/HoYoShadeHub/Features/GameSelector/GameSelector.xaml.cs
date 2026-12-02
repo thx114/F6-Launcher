@@ -6,7 +6,6 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.Win32;
 using HoYoShadeHub.Core;
 using HoYoShadeHub.Core.HoYoPlay;
@@ -175,7 +174,7 @@ public sealed partial class GameSelector : UserControl
         List<GameInfo> gameInfos = GetCachedGameInfos();
         InitializeGameIconsArea(gameInfos);
         InitializeGameServerArea(gameInfos);
-        InitializeInstalledGamesCommand.Execute(null);
+        _installedGamesUpdated = DateTimeOffset.MinValue;
     }
 
 
@@ -201,6 +200,7 @@ public sealed partial class GameSelector : UserControl
     {
         if (!_lifetime.Exit()) return;
         _refresh.Cancel();
+        _initializeInstalledGamesCancellationTokenSource?.Cancel();
         WeakReferenceMessenger.Default.UnregisterAll(this);
         if (_attachedRoot is not null) _attachedRoot.Changed -= XamlRoot_Changed;
         _attachedRoot = null;
@@ -1054,133 +1054,6 @@ public sealed partial class GameSelector : UserControl
 
 
     /// <summary>
-    /// 游戏图标黑色压暗遮罩：黑只落在图标不透明像素上（圆形图标的透明外圈不再被填成方黑底）。
-    /// WinUI 3 没有 OpacityMask（UWP 才有，写在模板里还会把 XamlCompiler 搞崩），
-    /// 用 Composition MaskBrush 实现：Source = 黑色，Mask = 同一张图标的 alpha。
-    /// </summary>
-    /// <summary>
-    /// 黑色压暗遮罩：把图标本身调暗（alpha 不动）后当 Rectangle.Fill ——
-    /// 黑只落在图标不透明的像素上，圆形图标的透明外圈不再被填成方黑底。
-    /// WinUI 3 没有 OpacityMask（UWP 才有，写在 DataTemplate 里还会把 XamlCompiler 搞崩），
-    /// 所以只能 Loaded 时在后台代码里挂。
-    /// </summary>
-    private async void Rectangle_GameIconDim_Loaded(object sender, RoutedEventArgs e)
-    {
-        if (sender is not FrameworkElement { DataContext: GameBizIcon icon } element)
-        {
-            return;
-        }
-
-        try
-        {
-            if (string.IsNullOrWhiteSpace(icon.GameIcon) || !Uri.TryCreate(icon.GameIcon, UriKind.Absolute, out Uri? uri))
-            {
-                return;
-            }
-
-            ImageSource? darkened = await CreateDarkenedIconAsync(uri);
-            if (darkened is not null && ReferenceEquals(element.DataContext, icon))
-            {
-                element.SetValue(Microsoft.UI.Xaml.Shapes.Rectangle.FillProperty, new ImageBrush
-                {
-                    Stretch = Stretch.Uniform,
-                    ImageSource = darkened,
-                });
-            }
-        }
-        catch (Exception ex)
-        {
-            AppConfig.GetLogger<GameSelector>().LogDebug(ex, "Game icon dim mask");
-        }
-    }
-
-
-    /// <summary>解码图标 → RGB 乘 0.4（≈ 原来的 #99000000 叠黑），alpha 不动，透明处依旧透明</summary>
-    private static async Task<ImageSource?> CreateDarkenedIconAsync(Uri uri)
-    {
-        try
-        {
-            // 启动器是无包应用（启动壳 + 松散资源目录）：ms-appx 走 Windows.Storage
-            // 需要包身份，RandomAccessStreamReference.CreateFromUri 会直接抛异常 ——
-            // 这正是米家游戏图标压暗不生效的原因。ms-appx 直接映到 exe 旁边的松散文件。
-            Windows.Storage.Streams.IRandomAccessStream stream;
-            if (uri.IsFile)
-            {
-                stream = File.OpenRead(uri.LocalPath).AsRandomAccessStream();
-            }
-            else if (uri.Scheme.Equals("ms-appx", StringComparison.OrdinalIgnoreCase))
-            {
-                string path = Path.Combine(AppContext.BaseDirectory, uri.AbsolutePath.TrimStart('/'));
-                if (!File.Exists(path))
-                {
-                    return null;
-                }
-
-                stream = File.OpenRead(path).AsRandomAccessStream();
-            }
-            else
-            {
-                var reference = Windows.Storage.Streams.RandomAccessStreamReference.CreateFromUri(uri);
-                stream = await reference.OpenReadAsync();
-            }
-
-            using (stream)
-            {
-                var decoder = await Windows.Graphics.Imaging.BitmapDecoder.CreateAsync(stream);
-                uint w = decoder.PixelWidth;
-                uint h = decoder.PixelHeight;
-                const uint maxSide = 96;
-                if (Math.Max(w, h) > maxSide)
-                {
-                    double scale = maxSide / (double)Math.Max(w, h);
-                    w = Math.Max(1, (uint)(w * scale));
-                    h = Math.Max(1, (uint)(h * scale));
-                }
-
-                var transform = new Windows.Graphics.Imaging.BitmapTransform { ScaledWidth = w, ScaledHeight = h };
-                var pixelData = await decoder.GetPixelDataAsync(
-                    Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8,
-                    Windows.Graphics.Imaging.BitmapAlphaMode.Premultiplied,
-                    transform,
-                    Windows.Graphics.Imaging.ExifOrientationMode.RespectExifOrientation,
-                    Windows.Graphics.Imaging.ColorManagementMode.DoNotColorManage);
-                byte[] pixels = pixelData.DetachPixelData();
-
-                // RGB 乘 0.7（≈ 叠 30% 黑 #4D000000），alpha 不动 —— 透明处依旧透明
-                for (int i = 0; i + 2 < pixels.Length; i += 4)
-                {
-                    pixels[i] = (byte)(pixels[i] * 0.7);
-                    pixels[i + 1] = (byte)(pixels[i + 1] * 0.7);
-                    pixels[i + 2] = (byte)(pixels[i + 2] * 0.7);
-                }
-
-                // 不能塞 WriteableBitmap：WinUI 3 的 WriteableBitmap 渲染时忽略像素 alpha
-                // （透明角会渲成不透明黑）。重新编码成 PNG 再走 BitmapImage ——
-                // 标准图像管线是认 alpha 的（列表里图标本身能正常透明就是证明）。
-                var png = new Windows.Storage.Streams.InMemoryRandomAccessStream();
-                var encoder = await Windows.Graphics.Imaging.BitmapEncoder.CreateAsync(
-                    Windows.Graphics.Imaging.BitmapEncoder.PngEncoderId, png);
-                encoder.SetPixelData(
-                    Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8,
-                    Windows.Graphics.Imaging.BitmapAlphaMode.Premultiplied,
-                    w, h, 96, 96, pixels);
-                await encoder.FlushAsync();
-                png.Seek(0);
-
-                var bitmap = new BitmapImage();
-                await bitmap.SetSourceAsync(png);
-                return bitmap;
-            }
-        }
-        catch (Exception ex)
-        {
-            AppConfig.GetLogger<GameSelector>().LogDebug(ex, "Create darkened icon: {Uri}", uri);
-            return null;
-        }
-    }
-
-
-    /// <summary>
     /// 鼠标移入到游戏图标
     /// </summary>
     /// <param name="sender"></param>
@@ -1191,7 +1064,7 @@ public sealed partial class GameSelector : UserControl
         {
             if (!icon.IsSelected)
             {
-                icon.MaskOpacity = 0;
+                icon.IconOpacity = 1;
             }
         }
     }
@@ -1209,7 +1082,7 @@ public sealed partial class GameSelector : UserControl
         {
             if (!icon.IsSelected)
             {
-                icon.MaskOpacity = 1;
+                icon.IconOpacity = 0.7;
             }
         }
     }
@@ -1310,6 +1183,7 @@ public sealed partial class GameSelector : UserControl
 
     private void HideFullBackground()
     {
+        _initializeInstalledGamesCancellationTokenSource?.Cancel();
         Border_FullBackground.Opacity = 0;
         Border_FullBackground.IsHitTestVisible = false;
         Border_FullBackground.Visibility = Visibility.Collapsed;
@@ -1637,7 +1511,8 @@ public sealed partial class GameSelector : UserControl
                     icon.UpdateInfo(info);
                 }
             }
-            if (operation.IsCurrent) await InitializeInstalledGamesCommand.ExecuteAsync(null);
+            // 网络元数据刷新不应触发游戏目录的递归空间扫描。
+            _installedGamesUpdated = DateTimeOffset.MinValue;
         }
         catch { }
     }
@@ -1786,6 +1661,7 @@ public sealed partial class GameSelector : UserControl
 
 
     private CancellationTokenSource? _initializeInstalledGamesCancellationTokenSource;
+    private DateTimeOffset _installedGamesUpdated;
 
 
     /// <summary>
@@ -1796,79 +1672,49 @@ public sealed partial class GameSelector : UserControl
     private async Task InitializeInstalledGamesAsync()
     {
         const double GB = 1 << 30;
+        if (!_lifetime.IsActive) return;
+        _initializeInstalledGamesCancellationTokenSource?.Cancel();
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        _initializeInstalledGamesCancellationTokenSource = cancellation;
+        CancellationToken token = cancellation.Token;
+        var timer = Stopwatch.StartNew();
         try
         {
-            _initializeInstalledGamesCancellationTokenSource?.Cancel();
-            _initializeInstalledGamesCancellationTokenSource = new();
-            CancellationToken token = _initializeInstalledGamesCancellationTokenSource.Token;
-
+            // 在 UI 上只捕获身份；路径探测、递归、大小和硬链接统计全部在后台完成。
+            var servers = GameBizDisplays.SelectMany(display => display.Servers
+                .Select(server => (Group: display.GameInfo.GameBiz.ToGame().Value, Icon: server,
+                    CustomPath: server.IsCustom ? server.CustomEntry?.GameDirectory : null,
+                    Id: new GameId { Id = server.GameId.Id, GameBiz = server.GameId.GameBiz })))
+                .DistinctBy(x => x.Id.Id).ToArray();
+            var sizes = await Task.Run(() => InstalledGameSizeScanner.Measure(servers
+                .Select(x => new InstalledGameDirectory(x.Id.Id, x.Group,
+                    x.CustomPath ?? GameLauncherService.GetGameInstallPath(x.Id)))
+                .ToArray(), token), token);
+            token.ThrowIfCancellationRequested();
             InstalledGames.Clear();
-            InstalledGamesActualSize = null;
-            InstalledGamesSavedSize = null;
-            List<FileInfo> files = new();
-
-            foreach (GameBizDisplay display in GameBizDisplays)
+            foreach (var size in sizes.Games)
             {
-                List<FileInfo> _duplicateFiles = new();
-                int serverCount = 0;
-                foreach (GameBizIcon server in display.Servers)
-                {
-                    string? installPath = GameLauncherService.GetGameInstallPath(server.GameId);
-                    if (Directory.Exists(installPath))
-                    {
-                        server.InstallPath = installPath;
-                        var _files = new DirectoryInfo(installPath).EnumerateFiles("*", SearchOption.AllDirectories).ToList();
-                        server.TotalSize = _files.Sum(x => x.Length);
-                        InstalledGames.Add(server);
-                        if (_files.Count() > 0)
-                        {
-                            serverCount++;
-                            _duplicateFiles.AddRange(_files);
-                        }
-                    }
-                }
-                if (serverCount > 1)
-                {
-                    files.AddRange(_duplicateFiles);
-                }
+                var icon = servers.First(x => x.Id.Id == size.Id).Icon;
+                icon.InstallPath = size.Path;
+                icon.TotalSize = size.Bytes;
+                InstalledGames.Add(icon);
             }
-            long totalSize = InstalledGames.Sum(x => x.TotalSize);
-            InstalledGamesActualSize = $"{totalSize / GB:F2}GB";
-
-            if (token.IsCancellationRequested)
-            {
-                return;
-            }
-
-            if (files.Count > 0)
-            {
-                (long fileSize, long actualSize) = await Task.Run(() =>
-                {
-                    long size = 0;
-                    Dictionary<string, long> dic = new();
-                    foreach (var file in files)
-                    {
-                        size += file.Length;
-                        using var handle = File.OpenHandle(file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                        var idInfo = Kernel32.GetFileInformationByHandleEx<Kernel32.FILE_ID_INFO>(handle, Kernel32.FILE_INFO_BY_HANDLE_CLASS.FileIdInfo);
-                        var idInfoBytes = MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref idInfo, 1));
-                        dic[Convert.ToHexString(idInfoBytes)] = file.Length;
-                    }
-                    return (size, dic.Values.Sum());
-                }, token);
-
-                if (token.IsCancellationRequested)
-                {
-                    return;
-                }
-
-                InstalledGamesActualSize = $"{(totalSize - fileSize + actualSize) / GB:F2}GB";
-                InstalledGamesSavedSize = $"{(fileSize - actualSize) / GB:F2}GB";
-            }
+            InstalledGamesActualSize = $"{sizes.ActualBytes / GB:F2}GB";
+            InstalledGamesSavedSize = sizes.LogicalBytes > sizes.ActualBytes
+                ? $"{(sizes.LogicalBytes - sizes.ActualBytes) / GB:F2}GB" : null;
+            _installedGamesUpdated = DateTimeOffset.UtcNow;
+            _logger.LogInformation("Installed game sizes: count={Count}, backgroundMs={Elapsed:F1}",
+                sizes.Games.Count, timer.Elapsed.TotalMilliseconds);
         }
+        catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            Debug.WriteLine(ex);
+            _logger.LogWarning(ex, "Calculate installed game sizes");
+        }
+        finally
+        {
+            if (ReferenceEquals(_initializeInstalledGamesCancellationTokenSource, cancellation))
+                _initializeInstalledGamesCancellationTokenSource = null;
         }
     }
 
@@ -2111,6 +1957,8 @@ public sealed partial class GameSelector : UserControl
     /// <summary>「已装游戏」平时收在 Expander 里，展开的时候让它有顺序地露出来。</summary>
     private void Expander_InstalledGames_Expanding(Expander sender, ExpanderExpandingEventArgs args)
     {
+        if (DateTimeOffset.UtcNow - _installedGamesUpdated > TimeSpan.FromMinutes(10))
+            InitializeInstalledGamesCommand.Execute(null);
         DispatcherQueue.TryEnqueue(() => MotionAnimations.PlayListEntrance(ItemsControl_InstalledGames, pointerScale: true));
     }
 

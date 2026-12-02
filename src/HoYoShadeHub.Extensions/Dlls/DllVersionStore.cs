@@ -220,7 +220,8 @@ public sealed class DllVersionStore
                     }
 
                     string target = Path.Combine(dir, Path.GetFileName(source));
-                    if (HysxFileLink.IsNeuralRuntime(source)
+                    bool binary = HysxFileLink.IsRuntimeBinary(source);
+                    if (HysxFileLink.IsNeuralRuntime(source) || (binary && HysxFileLink.SameVolume(source, target))
                         ? HysxFileLink.AreHardLinked(source, target)
                         : HysxFileLink.IsUpToDate(source, target))
                     {
@@ -238,6 +239,7 @@ public sealed class DllVersionStore
                         if (familyId.Equals("dlssnr", StringComparison.OrdinalIgnoreCase))
                             NrRuntimeLibrary.RememberVersion(Path.GetDirectoryName(RootPath)!, version, canonical);
                     }
+                    else if (binary) HysxFileLink.DeployRuntimeBinary(source, target);
                     else HysxFileLink.LinkOrCopy(source, target);
                     archived++;
                 }

@@ -1,4 +1,7 @@
 using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using HoYoShadeHub.Extensions.Services;
 
 namespace HoYoShadeHub.Extensions.Tests;
@@ -11,6 +14,7 @@ internal static class PackageInstallSafetyTests
         Directory.CreateDirectory(root);
         try
         {
+            await LocalAddonInstallProgressTests.RunAsync(root);
             foreach (string game in new[] { "../..", "..\\..", "C:\\outside", "hk4e/child", ".", "" })
                 Reject(() => new OverlayManifest { Schema = 1, Game = game }.ValidatePaths(root));
             Reject(() => new OverlayManifest
@@ -101,6 +105,21 @@ internal static class PackageInstallSafetyTests
             await RejectAsync(() => overlayInstaller.InstallAsync(badOverlay, LocalPackageKind.Overlay));
             Check(File.ReadAllText(Path.Combine(cache, "sentinel")) == "cache state", "Unsafe game deleted cache");
             Check(!File.Exists(Path.Combine(modules, "payload.dll")), "Unsafe game wrote before preflight");
+            string incompleteMi = Path.Combine(root, "incomplete-mi.zip");
+            using (var zip = ZipFile.Open(incompleteMi, ZipArchiveMode.Create))
+            {
+                using (var writer = new StreamWriter(zip.CreateEntry("filelist.json").Open()))
+                    writer.Write("""
+                        {"hysxOverlay":1,"requiresBundledMi":true,"optiscaler":{"sourceId":"F6","version":"v5.3"},
+                         "targets":[{"from":"Modules","to":"modules"}]}
+                        """);
+                using (var writer = new StreamWriter(zip.CreateEntry("Modules/started-copy.txt").Open()))
+                    writer.Write("write must not happen");
+            }
+            await RejectAsync(() => overlayInstaller.InstallAsync(incompleteMi, LocalPackageKind.Overlay));
+            Check(!File.Exists(Path.Combine(modules, "started-copy.txt")), "Incomplete MI overlay wrote to installation before preflight");
+            Console.WriteLine("PASS incomplete v5.3 MI overlay rejected before copying into the installation");
+            await CheckBundledMiOverlayAsync(root);
             string goodOverlay = Path.Combine(root, "good-overlay.zip");
             MakeOverlay(goodOverlay, "hkrpg_bilibili");
             var reports = new List<LocalInstallProgress>();
@@ -186,12 +205,78 @@ internal static class PackageInstallSafetyTests
             string lockedFile = Path.Combine(modules, "payload.dll");
             using (File.Open(lockedFile, FileMode.Open, FileAccess.Read, FileShare.None))
             {
-                var partial = await overlayInstaller.InstallAsync(goodOverlay, LocalPackageKind.Overlay).WaitAsync(TimeSpan.FromSeconds(20));
-                Check(partial.Details.Any(d => d.Contains("占用")), "Locked file failure not surfaced");
+                try
+                {
+                    await overlayInstaller.InstallAsync(goodOverlay, LocalPackageKind.Overlay).WaitAsync(TimeSpan.FromSeconds(20));
+                    throw new InvalidOperationException("Locked overlay completed without reporting the blocked file");
+                }
+                catch (IOException ex) when (ex.Message.Contains("占用") && ex.Message.Contains("payload.dll")) { }
             }
             Check(!Directory.EnumerateFiles(modules, "*.hysx-new-*", SearchOption.AllDirectories).Any(), "Staging copy leaked after failure");
         }
         finally { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); }
+    }
+
+    private static async Task CheckBundledMiOverlayAsync(string root)
+    {
+        string recipient = Path.Combine(root, "覆盖包 接收方");
+        string opti = Path.Combine(recipient, "OptiScaler");
+        string cache = Path.Combine(recipient, "cache");
+        LocalPackageInstaller Installer(string version) => new(opti, Path.Combine(recipient, "Addons"),
+            Path.Combine(recipient, "Modules"), cacheRoot: cache, launcherVersion: version);
+        var installer = Installer("2.0.0");
+        const string build = "OptiScaler/F6/v5.3/";
+        string[] games = ["hk4e", "hkrpg", "nap"];
+        var entries = new Dictionary<string, string>
+        {
+            [build + "OptiScaler.dll"] = "fixture runtime identity",
+            [build + "F6Mod.asi"] = "fixture Mod ASI identity",
+        };
+        foreach (string importer in new[] { "GIMI", "SRMI", "ZZMI" })
+        {
+            entries[build + $"MiCore/{importer}/d3dx.ini"] = $"[Include]\ninclude=Core/{importer}.ini\ninclude_recursive=Mods\n";
+            entries[build + $"MiCore/{importer}/Core/{importer}.ini"] = $"namespace={importer}\n";
+        }
+        foreach (string game in games) entries[$"GamePack/{game}/auto.json"] = "{\"actions\":[]}";
+        string manifest = JsonSerializer.Serialize(new
+        {
+            hysxOverlay = 1,
+            requiresBundledMi = true,
+            requiresF6ModAsi = true,
+            minLauncherVersion = "2.0.0",
+            optiscaler = new { sourceId = "F6", version = "v5.3", select = false },
+            targets = new[] { new { from = "OptiScaler", to = "optiscaler" } },
+            gamePacks = games.Select(game => new { game, path = $"GamePack/{game}" }),
+            files = entries.Select(entry => new { path = entry.Key, size = Encoding.UTF8.GetByteCount(entry.Value),
+                sha256 = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(entry.Value))) }),
+        });
+        string Package(string name, string? tampered = null, string? omitted = null)
+        {
+            string path = Path.Combine(root, name + ".zip");
+            using var zip = ZipFile.Open(path, ZipArchiveMode.Create);
+            foreach (var entry in entries.Append(KeyValuePair.Create("filelist.json", manifest)))
+            {
+                if (omitted is not null && entry.Key.EndsWith(omitted, StringComparison.Ordinal)) continue;
+                using var writer = new StreamWriter(zip.CreateEntry(entry.Key).Open(), new UTF8Encoding(false));
+                writer.Write(tampered is not null && entry.Key.EndsWith(tampered, StringComparison.Ordinal) ? entry.Value + "changed" : entry.Value);
+            }
+            return path;
+        }
+        await RejectAsync(() => installer.InstallAsync(Package("tampered-bundled-mi", "ZZMI.ini"), LocalPackageKind.Overlay));
+        await RejectAsync(() => installer.InstallAsync(Package("tampered-mod-asi", "F6Mod.asi"), LocalPackageKind.Overlay));
+        await RejectAsync(() => installer.InstallAsync(Package("missing-mod-asi", omitted: "F6Mod.asi"), LocalPackageKind.Overlay));
+        Check(!Directory.Exists(Path.Combine(opti, "F6", "v5.3")), "Tampered core created a runtime directory");
+        string valid = Package("valid-bundled-mi");
+        await RejectAsync(() => Installer("1.4.9.2").InstallAsync(valid, LocalPackageKind.Overlay));
+        Check(!Directory.Exists(Path.Combine(opti, "F6", "v5.3")), "Rejected launcher version created a runtime directory");
+        for (int attempt = 0; attempt < 2; attempt++)
+            await installer.InstallAsync(valid, LocalPackageKind.Overlay).WaitAsync(TimeSpan.FromSeconds(20));
+        foreach (var entry in entries.Where(entry => entry.Key.StartsWith(build, StringComparison.Ordinal)))
+            Check(File.ReadAllText(Path.Combine(recipient, entry.Key)) == entry.Value, "Installed bundled MI payload differs: " + entry.Key);
+        foreach (string game in games)
+            Check(File.ReadAllText(Path.Combine(cache, "games", ".pending-gamepacks", game, "auto.json")) == entries[$"GamePack/{game}/auto.json"],
+                "Bundled MI overlay missed game " + game);
+        Console.WriteLine("PASS bundled MI ZIP verifies hashes and imports all three GamePacks twice under a portable path");
     }
 
     private sealed class NoPumpContext : SynchronizationContext

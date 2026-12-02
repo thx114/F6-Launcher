@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using HoYoShadeHub.Extensions.Games;
 
 namespace HoYoShadeHub.Features.Xxmi;
 
@@ -69,6 +70,18 @@ internal static class XxmiModManager
     /// </summary>
     public static string? LocalPreview(string? modDirectory)
     {
+        if (File.Exists(modDirectory) && Path.GetExtension(modDirectory).Equals(".ini", StringComparison.OrdinalIgnoreCase))
+        {
+            string file = Path.GetFullPath(modDirectory!);
+            string stem = Path.Combine(Path.GetDirectoryName(file)!, Path.GetFileNameWithoutExtension(file));
+            foreach (string suffix in new[] { ".preview", "-preview", "_preview", "" })
+            foreach (string ext in new[] { ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif" })
+            {
+                string preview = stem + suffix + ext;
+                if (File.Exists(preview) && (File.GetAttributes(preview) & FileAttributes.ReparsePoint) == 0) return preview;
+            }
+            return null;
+        }
         if (string.IsNullOrWhiteSpace(modDirectory) || !Directory.Exists(modDirectory))
         {
             return null;

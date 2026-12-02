@@ -1,5 +1,7 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using NuGet.Versioning;
 
 namespace HoYoShadeHub.Extensions.Services;
 
@@ -54,6 +56,8 @@ public sealed class OverlayManifestFile
     [JsonPropertyName("path")] public string? Path { get; set; }
 
     [JsonPropertyName("size")] public long? Size { get; set; }
+
+    [JsonPropertyName("sha256")] public string? Sha256 { get; set; }
 }
 
 /// <summary>覆盖包里的 OptiScaler 构建声明</summary>
@@ -136,6 +140,12 @@ public sealed class OverlayManifest
 
     [JsonPropertyName("note")] public string? Note { get; set; }
 
+    [JsonPropertyName("requiresBundledMi")] public bool RequiresBundledMi { get; set; }
+
+    [JsonPropertyName("requiresF6ModAsi")] public bool RequiresF6ModAsi { get; set; }
+
+    [JsonPropertyName("minLauncherVersion")] public string? MinLauncherVersion { get; set; }
+
     [JsonPropertyName("targets")] public List<OverlayManifestTarget> Targets { get; set; } = [];
 
     [JsonPropertyName("dlls")] public List<OverlayManifestDll> Dlls { get; set; } = [];
@@ -151,8 +161,51 @@ public sealed class OverlayManifest
 
     public bool IsValid => EffectiveSchema > 0;
 
+    public void ValidateLauncherVersion(string? launcherVersion)
+    {
+        if (MinLauncherVersion is null) return;
+        if (!NuGetVersion.TryParse(MinLauncherVersion, out var required))
+            throw new InvalidDataException("覆盖包指定的最低启动器版本无效。");
+        if (!NuGetVersion.TryParse(launcherVersion, out var current) || current.CompareTo(required) < 0)
+            throw new InvalidDataException($"覆盖包需要启动器 {required} 或更新版本，当前版本为 {launcherVersion ?? "未知"}。");
+    }
+
     public void ValidatePaths(string packageRoot)
     {
+        if (RequiresF6ModAsi && !RequiresBundledMi)
+            throw new InvalidDataException("F6Mod.asi requires the bundled MI runtime.");
+        if (RequiresBundledMi)
+        {
+            if (OptiScaler is not { SourceId: "F6", Version: "v5.3" })
+                throw new InvalidDataException("The bundled MI overlay must identify the F6/v5.3 build.");
+            const string runtime = "OptiScaler/F6/v5.3/";
+            const string core = runtime + "MiCore/";
+            var bundledFiles = Files.Where(file => file.Path?.StartsWith(core, StringComparison.OrdinalIgnoreCase) == true ||
+                string.Equals(file.Path, runtime + "OptiScaler.dll", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(file.Path, runtime + "F6Mod.asi", StringComparison.OrdinalIgnoreCase)).ToList();
+            var listed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var file in bundledFiles)
+            {
+                string path = PackageTree.ResolveRelative(packageRoot, file.Path!);
+                if (!listed.Add(file.Path!) || !File.Exists(path))
+                    throw new InvalidDataException("Duplicate or missing bundled MI file: " + file.Path);
+                using var input = File.OpenRead(path);
+                if (file.Size != input.Length || !string.Equals(file.Sha256, Convert.ToHexString(SHA256.HashData(input)), StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Bundled MI payload failed verification: " + file.Path);
+            }
+            foreach (string required in new[] { "OptiScaler.dll", "MiCore/GIMI/d3dx.ini", "MiCore/SRMI/d3dx.ini", "MiCore/ZZMI/d3dx.ini" })
+            {
+                string relative = runtime + required;
+                if (!listed.Contains(relative))
+                    throw new InvalidDataException("Missing bundled MI payload: " + relative);
+            }
+            if (RequiresF6ModAsi && !listed.Contains(runtime + "F6Mod.asi"))
+                throw new InvalidDataException("Missing bundled MI payload: " + runtime + "F6Mod.asi");
+            var actualCore = Directory.EnumerateFiles(PackageTree.ResolveRelative(packageRoot, core.TrimEnd('/')), "*", SearchOption.AllDirectories);
+            foreach (string file in actualCore)
+                if (!listed.Contains(Path.GetRelativePath(packageRoot, file).Replace('\\', '/')))
+                    throw new InvalidDataException("Unlisted file in bundled MI directory: " + file);
+        }
         if (Game is not null) PackageTree.ValidateGame(Game);
         if (GamePacks.Count > 0 && !string.IsNullOrWhiteSpace(Game))
             throw new InvalidDataException("Overlay manifest cannot combine game and gamePacks.");

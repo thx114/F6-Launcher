@@ -87,6 +87,7 @@ public sealed class LocalPackageInstaller
     private readonly string _shadeRoot;
     private readonly ShadeHost? _shadeHost;
     private readonly string _cacheRoot;
+    private readonly string? _launcherVersion;
 
     /// <param name="optiscalerRoot">OptiScaler 本地库根目录</param>
     /// <param name="addonsDirectory">HoYoShade 的 addons 目录（DLL 运行时来源）</param>
@@ -95,6 +96,7 @@ public sealed class LocalPackageInstaller
     /// <param name="shadeRoot">HoYoShade 框架根目录（覆盖包往这儿盖）；不传就从 addonsDirectory 反推</param>
     /// <param name="shadeHost">宿主 —— 归档「已装插件的当前版本」要用；没有就跳过插件归档</param>
     /// <param name="cacheRoot">缓存根 —— dll / 插件的版本归档落在它下面；没有就跳过归档</param>
+    /// <param name="launcherVersion">当前启动器版本，用于在复制覆盖包前检查最低版本</param>
     public LocalPackageInstaller(
         string optiscalerRoot,
         string addonsDirectory,
@@ -102,7 +104,8 @@ public sealed class LocalPackageInstaller
         IEnumerable<string>? otherOptiBuildDirectories = null,
         string? shadeRoot = null,
         ShadeHost? shadeHost = null,
-        string? cacheRoot = null)
+        string? cacheRoot = null,
+        string? launcherVersion = null)
     {
         _optiscalerRoot = optiscalerRoot;
         _addonsDirectory = addonsDirectory;
@@ -111,6 +114,7 @@ public sealed class LocalPackageInstaller
         _shadeRoot = string.IsNullOrWhiteSpace(shadeRoot) ? DeriveShadeRoot(addonsDirectory) : shadeRoot;
         _shadeHost = shadeHost;
         _cacheRoot = cacheRoot ?? string.Empty;
+        _launcherVersion = launcherVersion;
     }
 
     /// <summary>从 <c>&lt;HoYoShade&gt;\reshade-shaders\Addons</c> 反推 HoYoShade 根目录</summary>
@@ -266,7 +270,8 @@ public sealed class LocalPackageInstaller
     private static bool IsLauncherAppPackage(List<string> names)
         => names.Any(n => n.Equals("version.ini", StringComparison.OrdinalIgnoreCase))
            || names.Any(n => n.StartsWith("app-", StringComparison.OrdinalIgnoreCase)
-                             && n.EndsWith("/HoYoShadeHub.exe", StringComparison.OrdinalIgnoreCase));
+                             && (n.EndsWith("/F6Launcher.exe", StringComparison.OrdinalIgnoreCase)
+                                 || n.EndsWith("/HoYoShadeHub.exe", StringComparison.OrdinalIgnoreCase)));
 
     /// <summary>
     /// 是不是「一键覆盖包」：顶层带 <c>filelist.json</c>（权威标记），
@@ -329,12 +334,12 @@ public sealed class LocalPackageInstaller
 
         cancellationToken.ThrowIfCancellationRequested();
 
-        progress?.Report(new(0, "正在识别安装包…"));
+        progress?.Report(new(null, "正在识别安装包…"));
         LocalPackageKind kind = kindOverride ?? DetectKind(file);
 
         LocalPackageInstallResult result = kind switch
         {
-            LocalPackageKind.Addon => await InstallAddonAsync(file, cancellationToken),
+            LocalPackageKind.Addon => await InstallAddonAsync(file, cancellationToken, progress),
             LocalPackageKind.OptiScaler => await InstallOptiScalerAsync(file, cancellationToken),
             LocalPackageKind.Module => InstallModule(file, cancellationToken),
             LocalPackageKind.Overlay => await InstallOverlayAsync(file, cancellationToken, progress),
@@ -345,10 +350,30 @@ public sealed class LocalPackageInstaller
         };
         if (!string.IsNullOrWhiteSpace(_cacheRoot))
         {
-            var errors = NrRuntimeLibrary.Consolidate(_cacheRoot, _addonsDirectory, _optiscalerRoot, _cacheRoot);
-            if (errors.Count > 0) throw new IOException("NR 硬链接整理未完成：" + string.Join(Environment.NewLine, errors));
+            // A standalone build/module cannot change other installed builds or per-game runtimes.
+            string?[] roots = kind switch
+            {
+                LocalPackageKind.Addon => [_addonsDirectory],
+                LocalPackageKind.OptiScaler or LocalPackageKind.Module => [result.TargetPath],
+                _ => [_addonsDirectory, _optiscalerRoot, _cacheRoot],
+            };
+            progress?.Report(new(90, "正在整理本次安装的二进制硬链接…"));
+            var nrProgress = new InlineProgress<NrRuntimeLibrary.ConsolidationProgress>(p =>
+                progress?.Report(new(90,
+                    $"正在整理 NR 硬链接（{p.Completed}/{p.Total}）：{Path.GetFileName(Path.GetDirectoryName(p.File))}")));
+            IReadOnlyList<string> nrErrors = kind == LocalPackageKind.Addon ? [] :
+                NrRuntimeLibrary.ConsolidateScoped(_cacheRoot, roots, nrProgress, cancellationToken);
+            var errors = nrErrors
+                .Concat(RuntimeBinaryLinks.Consolidate(roots, cancellationToken)).ToArray();
+            if (errors.Length > 0) throw new IOException("二进制硬链接整理未完成：" + string.Join(Environment.NewLine, errors));
         }
+        progress?.Report(new(90, "文件安装完成，准备刷新界面…"));
         return result;
+    }
+
+    private sealed class InlineProgress<T>(Action<T> report) : IProgress<T>
+    {
+        public void Report(T value) => report(value);
     }
 
     // ───────────────────────── addon / 插件 ─────────────────────────
@@ -356,7 +381,8 @@ public sealed class LocalPackageInstaller
     /// <summary>
     /// 安装插件：裸 addon 直接复制；zip 解压后把里面所有 addon 文件收进 Addons 目录。
     /// </summary>
-    private async Task<LocalPackageInstallResult> InstallAddonAsync(string file, CancellationToken cancellationToken)
+    private async Task<LocalPackageInstallResult> InstallAddonAsync(string file, CancellationToken cancellationToken,
+        IProgress<LocalInstallProgress>? progress)
     {
         string work = Path.Combine(TemporaryFolder.Path, "HoYoShadeHub.Local", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(work);
@@ -367,7 +393,9 @@ public sealed class LocalPackageInstaller
 
             if (Path.GetExtension(file).Equals(".zip", StringComparison.OrdinalIgnoreCase))
             {
-                ZipExtractor.ExtractToDirectory(file, Path.Combine(work, "payload"));
+                progress?.Report(new(2, "正在解压插件…"));
+                ZipExtractor.ExtractToDirectory(file, Path.Combine(work, "payload"), cancellationToken,
+                    fraction => progress?.Report(new(fraction is null ? null : 2 + fraction * 28, "正在解压插件…")));
                 addonFiles.AddRange(Directory.EnumerateFiles(
                     Path.Combine(work, "payload"), "*", SearchOption.AllDirectories)
                     .Where(f => IsAddonFile(f)));
@@ -382,7 +410,12 @@ public sealed class LocalPackageInstaller
                 throw new FileNotFoundException("包里没有找到 .addon64 / .addon32 文件。");
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             Directory.CreateDirectory(_addonsDirectory);
+            long totalBytes = addonFiles.Sum(source => new FileInfo(source).Length);
+            long copiedBytes = 0, lastReport = 0;
+            byte[] buffer = new byte[128 * 1024];
+            progress?.Report(new(30, $"正在复制 {addonFiles.Count} 个插件…"));
 
             var installed = new List<string>();
             foreach (string source in addonFiles)
@@ -391,13 +424,40 @@ public sealed class LocalPackageInstaller
                 // 与 ExtensionInstaller 相同的「临时文件 + Move 换 inode」：直接 Copy 覆盖会保留目标 inode，
                 // 指着它的硬链接（版本归档 / 每游戏插件包）内容会被一起改掉 —— 老版本就白归档了
                 string target = Path.Combine(_addonsDirectory, Path.GetFileName(source));
-                string staged = target + ".hysx-new";
-                File.Copy(source, staged, overwrite: true);
-                File.Move(staged, target, overwrite: true);
+                string staged = target + ".hysx-new-" + Guid.NewGuid().ToString("N");
+                try
+                {
+                    await using (var input = new FileStream(source, FileMode.Open, FileAccess.Read,
+                        FileShare.Read, buffer.Length, useAsync: true))
+                    await using (var output = new FileStream(staged, FileMode.CreateNew, FileAccess.Write,
+                        FileShare.None, buffer.Length, useAsync: true))
+                    {
+                        int count;
+                        while ((count = await input.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) != 0)
+                        {
+                            await output.WriteAsync(buffer.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
+                            copiedBytes += count;
+                            long now = Environment.TickCount64;
+                            if (now - lastReport >= 100)
+                            {
+                                lastReport = now;
+                                progress?.Report(new(totalBytes == 0 ? 30 : 30 + 49 * Math.Min(1d, (double)copiedBytes / totalBytes),
+                                    $"正在复制 {Path.GetFileName(source)}…"));
+                            }
+                        }
+                        await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    File.Move(staged, target, overwrite: true);
+                }
+                finally
+                {
+                    if (File.Exists(staged)) File.Delete(staged);
+                }
                 installed.Add(Path.GetFileName(target));
             }
 
-            await Task.CompletedTask;
+            progress?.Report(new(80, $"已写入 {installed.Count} 个插件，正在读取版本…"));
 
             string primary = installed[0];
             return new LocalPackageInstallResult(
@@ -474,7 +534,7 @@ public sealed class LocalPackageInstaller
             target = Path.Combine(_optiscalerRoot, OptiScalerLibrary.Sanitize(sourceId),
                 OptiScalerLibrary.Sanitize(version));
             Directory.CreateDirectory(target);
-            File.Copy(file, Path.Combine(target, Path.GetFileName(file)), overwrite: true);
+            HysxFileLink.CopyAtomically(file, Path.Combine(target, Path.GetFileName(file)));
             WriteBuildManifest(target, sourceId, version, Path.GetFileName(file));
             details = await CompleteOptiScalerBuildAsync(target, cancellationToken);
         }
@@ -585,7 +645,7 @@ public sealed class LocalPackageInstaller
             version = ReadPeVersion(file);
             target = Path.Combine(_modulesRoot, OptiScalerLibrary.Sanitize(id));
             Directory.CreateDirectory(target);
-            File.Copy(file, Path.Combine(target, Path.GetFileName(file)), overwrite: true);
+            HysxFileLink.CopyAtomically(file, Path.Combine(target, Path.GetFileName(file)));
         }
 
         details.Add("已安装到模块目录");
@@ -626,7 +686,11 @@ public sealed class LocalPackageInstaller
             throw new InvalidOperationException("还没定位到 HoYoShade / OptiScaler 目录，没法覆盖安装。");
         }
 
-        string work = Path.Combine(TemporaryFolder.Path, "HoYoShadeHub.Local", Guid.NewGuid().ToString("N"));
+        // GamePack 中的 NR 必须硬链接进游戏缓存。系统 TEMP 可能在另一个卷，
+        // 因此覆盖包有缓存目标时直接在该目标卷解压，而不是放宽 NR 的复制限制。
+        string work = _cacheRoot.Length > 0
+            ? PackageTree.ResolveRelative(_cacheRoot, ".overlay-extract-" + Guid.NewGuid().ToString("N"))
+            : Path.Combine(TemporaryFolder.Path, "HoYoShadeHub.Local", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(work);
 
         try
@@ -640,6 +704,7 @@ public sealed class LocalPackageInstaller
             progress?.Report(new(45, "正在校验安装目标与包内容…"));
 
             OverlayManifest? manifest = OverlayManifest.Load(root);
+            manifest?.ValidateLauncherVersion(_launcherVersion);
             cancellationToken.ThrowIfCancellationRequested();
             PackageTree.ValidateTree(root);
             manifest?.ValidatePaths(root);
@@ -654,8 +719,8 @@ public sealed class LocalPackageInstaller
             string incomingGamePack = Path.Combine(root, "GamePack");
             if (Directory.Exists(incomingGamePack))
                 foreach (string incoming in Directory.EnumerateFiles(incomingGamePack, "*", SearchOption.AllDirectories))
-                    if (Path.GetFileName(incoming).StartsWith(".hysx_once", StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidDataException("GamePack cannot contain a local once ledger.");
+                    if (PackApplicationBatch.IsLocalState(incoming))
+                        throw new InvalidDataException("GamePack cannot contain local once/application state.");
             foreach (string destinationRoot in new[] { _shadeRoot, _optiscalerRoot, _modulesRoot })
                 if (Directory.Exists(destinationRoot)) PackageTree.ValidateTree(destinationRoot);
             if (manifest?.Game is { } pendingGame && _cacheRoot.Length > 0)
@@ -766,116 +831,55 @@ public sealed class LocalPackageInstaller
                 }
             }
 
-            if (total == 0 && stuck.Count == 0)
-            {
-                throw new FileNotFoundException(
-                    $"包里没找到 {ShadeOverlayFolder} / {OptiOverlayFolder} 目录，也没有 {OverlayManifest.FileName} 清单。");
-            }
-
             if (stuck.Count > 0)
+                throw new IOException("覆盖包文件未全部安装；保留旧应用批次，请关闭占用后重新导入：" + string.Join("、", stuck.Take(4)));
+
+            // GamePack 本身就是合法载荷，不要求另带框架或 Modules 占位文件。
+            // 当前游戏与 pending 共用经过校验的分阶段迁移；只有完整提交才刷新应用身份。
+            if (manifest is not null)
             {
-                details.Add("有文件被占用没换成（游戏或启动器正开着就会这样）：" + string.Join("、", stuck.Take(4)));
-            }
-
-            // 覆盖包的 GamePack\（auto.json / ini_config / 预设 / README）随包分发：
-            // 落进每个匹配游戏的覆盖包目录。不做这步的话，新机器导入后动作文件根本不在
-            // 包目录里 —— 没有确认框、13 个 once 步骤永远不会执行（启动选项/预设绑定全丢）。
-            if (manifest is { Game: { Length: > 0 } gameHint } && _cacheRoot.Length > 0)
-            {
-                string gamePackSource = Path.Combine(root, "GamePack");
-                string gamesRoot = Path.Combine(_cacheRoot, "games");
-                bool placed = false;
-                if (Directory.Exists(gamePackSource) && Directory.Exists(gamesRoot))
-                {
-                    foreach (string dir in Directory.EnumerateDirectories(gamesRoot))
-                    {
-                        string gameKey = Path.GetFileName(dir);
-                        if (gameKey.StartsWith(".", StringComparison.Ordinal))
-                            continue;
-                        if (!gameKey.StartsWith(gameHint, StringComparison.OrdinalIgnoreCase))
-                            continue;
-                        string packDir = GameAddonPack.PackDirectory(_cacheRoot, gameKey);
-                        Directory.CreateDirectory(packDir);
-                        int copied = PackageTree.Copy(gamePackSource, packDir, cancellationToken);
-                        if (copied > 0)
-                        {
-                            placed = true;
-                            gamePackReplaced = true;
-                            details.Add($"GamePack → {gameKey} 覆盖包目录：{copied} 个文件（打开该游戏插件页确认动作后即生效）");
-                        }
-                    }
-                }
-
-                // 游戏还没装/没扫到（games 下没有匹配目录）：暂存，游戏一出现就由
-
-                // GameAddonPackService.Sync 铺进它的包目录 —— 否则新机器导入即丢动作。
-
-                if (!placed && Directory.Exists(gamePackSource))
-
-                {
-
-                    string pendingRoot = PackageTree.ResolveRelative(gamesRoot, ".pending-gamepacks");
-                    string pending = PackageTree.ResolveRelative(pendingRoot, gameHint);
-                    string pendingStage = PackageTree.CreateStage(pending);
-                    try
-                    {
-                        PackageTree.Copy(gamePackSource, pendingStage, cancellationToken);
-                        cancellationToken.ThrowIfCancellationRequested();
-                        pending = PackageTree.ResolveRelative(pendingRoot, gameHint);
-                        PackageTree.Commit(pendingStage, pending);
-                        gamePackReplaced = true;
-                    }
-                    finally { HysxUtil.TryDeleteDirectory(pendingStage); }
-
-                    details.Add($"GamePack 已暂存（游戏 {gameHint}* 尚未注册）；游戏出现后会自动铺进其覆盖包目录");
-
-            }
-                }
-            if (manifest is { GamePacks.Count: > 0 } && _cacheRoot.Length > 0)
-            {
-                string gamesRoot = Path.Combine(_cacheRoot, "games");
-                foreach (OverlayManifestGamePack gamePack in manifest.GamePacks)
+                foreach (OverlayManifestGamePack gamePack in manifest.GetGamePacks())
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    string gamePackGameHint = gamePack.Game!;
-                    string gamePackSource = PackageTree.ResolveRelative(root, gamePack.Path!);
+                    string source = PackageTree.ResolveRelative(root, gamePack.Path!);
+                    if (!Directory.Exists(source)) continue; // 旧清单 game 也可仅作为框架兼容提示。
+                    if (_cacheRoot.Length == 0) throw new InvalidOperationException("无法定位游戏缓存目录，覆盖包动作未安装。");
+                    string hint = gamePack.Game!;
+                    string gamesRoot = PackageTree.ResolveRelative(_cacheRoot, "games");
+                    PackApplicationBatch.BeginImport(source);
                     bool placed = false;
                     if (Directory.Exists(gamesRoot))
                     {
-                        foreach (string dir in Directory.EnumerateDirectories(gamesRoot))
+                        foreach (string directory in Directory.EnumerateDirectories(gamesRoot))
                         {
-                            string gameKey = Path.GetFileName(dir);
-                            if (gameKey.StartsWith(".", StringComparison.Ordinal)
-                                || !gameKey.StartsWith(gamePackGameHint, StringComparison.OrdinalIgnoreCase))
-                                continue;
-                            string packDir = GameAddonPack.PackDirectory(_cacheRoot, gameKey);
-                            Directory.CreateDirectory(packDir);
-                            int copied = PackageTree.Copy(gamePackSource, packDir, cancellationToken);
-                            if (copied > 0)
-                            {
-                                placed = true;
-                                gamePackReplaced = true;
-                                details.Add($"GamePack → {gameKey} 覆盖包目录：{copied} 个文件（打开该游戏插件页确认动作后即生效）");
-                            }
+                            string key = Path.GetFileName(directory);
+                            if (key.StartsWith(".", StringComparison.Ordinal)
+                                || !key.StartsWith(hint, StringComparison.OrdinalIgnoreCase)) continue;
+                            string pack = GameAddonPack.PackDirectory(_cacheRoot, key);
+                            if (!PackPendingMigration.TryMigrate(source, pack, out string? error,
+                                removeSource: false, cancellationToken: cancellationToken))
+                                throw new IOException($"GamePack → {key} 安装未完成，旧批次保留：{error}");
+                            placed = gamePackReplaced = true;
+                            details.Add($"GamePack → {key} 覆盖包目录（完整安装批次；确认动作后生效）");
                         }
                     }
-
                     if (placed) continue;
                     string pendingRoot = PackageTree.ResolveRelative(gamesRoot, ".pending-gamepacks");
-                    string pending = PackageTree.ResolveRelative(pendingRoot, gamePackGameHint);
-                    string pendingStage = PackageTree.CreateStage(pending);
+                    string pending = PackageTree.ResolveRelative(pendingRoot, hint);
+                    string stage = PackageTree.CreateStage(pending);
                     try
                     {
-                        PackageTree.Copy(gamePackSource, pendingStage, cancellationToken);
+                        PackageTree.Copy(source, stage, cancellationToken);
                         cancellationToken.ThrowIfCancellationRequested();
-                        pending = PackageTree.ResolveRelative(pendingRoot, gamePackGameHint);
-                        PackageTree.Commit(pendingStage, pending);
+                        PackageTree.Commit(stage, pending);
                         gamePackReplaced = true;
                     }
-                    finally { HysxUtil.TryDeleteDirectory(pendingStage); }
-                    details.Add($"GamePack 已暂存（游戏 {gamePackGameHint}* 尚未注册）；游戏出现后会自动铺进其覆盖包目录");
+                    finally { HysxUtil.TryDeleteDirectory(stage); }
+                    details.Add($"GamePack 已暂存（游戏 {hint}* 尚未注册）；发现游戏后迁移同一批次");
                 }
             }
+            if (total == 0 && !gamePackReplaced)
+                throw new FileNotFoundException("包里没有可安装的框架、OptiScaler、模块或 GamePack 载荷。");
 
             // 归档：让 DLL 页 / 插件页认下「盘上这份是哪个版本」
             progress?.Report(new(82, "正在归档版本与登记安装结果…"));
@@ -1437,7 +1441,8 @@ public sealed class LocalPackageInstaller
         {
             string target = Path.Combine(destination, Path.GetRelativePath(source, file));
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            File.Copy(file, target, overwrite: true);
+            if (HysxFileLink.IsRuntimeBinary(file)) HysxFileLink.CopyAtomically(file, target);
+            else File.Copy(file, target, overwrite: true);
         }
     }
 }

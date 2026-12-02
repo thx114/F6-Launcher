@@ -5,6 +5,7 @@
 		<TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
 		<LangVersion>preview</LangVersion>
 		<RootNamespace>HoYoShadeHub</RootNamespace>
+		<AssemblyName>F6Launcher</AssemblyName>
 		<Nullable>enable</Nullable>
 		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
 		<ApplicationManifest>app.manifest</ApplicationManifest>
@@ -23,9 +24,12 @@
 		<CsWinRTAotOptimizerEnabled Condition="'$(Configuration)' == 'Debug'">false</CsWinRTAotOptimizerEnabled>
 		<CsWinRTAotOptimizerEnabled Condition="'$(Configuration)' != 'Debug'">true</CsWinRTAotOptimizerEnabled>
 		<CETCompat>false</CETCompat>
-		<Product>HoYoShade Hub</Product>
-		<Copyright>Copyright © 2025 HoYoShade Hub Team</Copyright>
+		<Product>F6 Launcher</Product>
+		<Copyright>Copyright (c) 2025 哆啦D夢|DuolaD; F6 modifications (c) 2026 thx114</Copyright>
 	</PropertyGroup>
+	<ItemGroup>
+		<Compile Include="..\Shared\BackgroundProtocol.cs;..\Shared\MultiplayerProcessNames.cs" Link="Shared\%(Filename)%(Extension)" />
+	</ItemGroup>
 	<ItemGroup>
 		<PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.0" />
 		<PackageReference Include="CommunityToolkit.WinUI.Animations" Version="8.2.250402" />
@@ -107,4 +111,33 @@
 	</ItemGroup>
 
 
+	<Target Name="UseIndependentForkBranding" BeforeTargets="AssignTargetPaths">
+		<ItemGroup>
+			<Content Remove="@(Content)" Condition="'%(Content.Link)' == 'Assets\logo.ico' Or '%(Content.Link)' == 'Assets\logo.png'" />
+		</ItemGroup>
+	</Target>
+	<ItemGroup>
+		<Content Include="Assets\f6-logo.png;Assets\f6-logo.ico" CopyToOutputDirectory="Always" CopyToPublishDirectory="Always" />
+	</ItemGroup>
+
+	<PropertyGroup>
+		<NativeInjectorOutput>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\$(BaseIntermediateOutputPath)native-injector\$(Platform)'))</NativeInjectorOutput>
+	</PropertyGroup>
+	<Target Name="BuildF6ShadeInjector" BeforeTargets="AssignTargetPaths" Condition="'$(DesignTimeBuild)' != 'true'">
+		<Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\..\..\native\HoYoShadeInjector\build.ps1&quot; -Output &quot;$(NativeInjectorOutput)&quot; -Architecture $(Platform)" />
+	</Target>
+	<PropertyGroup>
+		<BackgroundHostOutput>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\$(BaseIntermediateOutputPath)background-host\$(Platform)'))</BackgroundHostOutput>
+	</PropertyGroup>
+	<Target Name="BuildF6BackgroundHost" BeforeTargets="AssignTargetPaths" Condition="'$(DesignTimeBuild)' != 'true' And ('$(Platform)' == 'x64' Or '$(Platform)' == 'ARM64')">
+		<Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\..\F6Launcher.BackgroundHost\build.ps1&quot; -Output &quot;$(BackgroundHostOutput)&quot; -Architecture $(Platform)" />
+	</Target>
+	<ItemGroup Condition="'$(Platform)' == 'x64' Or '$(Platform)' == 'ARM64'">
+		<Content Include="$(BackgroundHostOutput)\F6Launcher.BackgroundHost.exe" Link="F6Launcher.BackgroundHost.exe" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+	</ItemGroup>
+	<ItemGroup>
+		<Content Include="$(NativeInjectorOutput)\F6ShadeInjector.exe" Link="F6ShadeInjector.exe" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+		<Content Include="..\..\native\HoYoShadeInjector\LICENSE" Link="F6ShadeInjector.LICENSE" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+		<Content Include="..\..\native\HoYoShadeInjector\ReShade_LICENSE" Link="F6ShadeInjector.ReShade_LICENSE" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+	</ItemGroup>
 </Project>

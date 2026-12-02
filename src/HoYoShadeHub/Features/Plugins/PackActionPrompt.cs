@@ -26,91 +26,135 @@ public static class PackActionConsentDialog
     private static int _showing;
 
     /// <param name="gameNames">这批动作会落到哪些游戏上（导入时可能一次多个服）；null = 当前游戏</param>
-    /// <returns>null = 下次再说（不记同意，下次还会问）；否则是用户**没勾选**的动作名（空 = 全装）</returns>
-    public static async Task<List<string>?> ShowAsync(XamlRoot xamlRoot, string packRoot, List<PackAutoAction> actions, string? gameNames = null)
+    /// <returns>null = 下次再说；否则保留每个原始步骤的勾选结果。</returns>
+    public static async Task<PackStepSelection?> ShowAsync(XamlRoot xamlRoot, string packRoot, List<PackAutoAction> actions, string? gameNames = null)
     {
         if (System.Threading.Interlocked.CompareExchange(ref _showing, 1, 0) != 0) return null;
         try { return await ShowCoreAsync(xamlRoot, packRoot, actions, gameNames); }
         finally { System.Threading.Interlocked.Exchange(ref _showing, 0); }
     }
 
-    private static async Task<List<string>?> ShowCoreAsync(XamlRoot xamlRoot, string packRoot,
+    private static async Task<PackStepSelection?> ShowCoreAsync(XamlRoot xamlRoot, string packRoot,
         List<PackAutoAction> actions, string? gameNames)
     {
         var panel = new StackPanel { Spacing = 10 };
         panel.Children.Add(new TextBlock
         {
-            Text = "这个覆盖包（auto.json）请求执行以下自定义动作。勾选要启用的（默认全部启用）："
+            Text = "勾选要应用的项目（默认全部勾选）。未勾选的项目现在及以后启动时都不会执行："
                    + (string.IsNullOrWhiteSpace(gameNames) ? string.Empty : $"\n影响的游戏：{gameNames}"),
             TextWrapping = TextWrapping.Wrap,
         });
 
-        var boxes = new List<CheckBox>();
-        foreach (PackAutoAction action in actions)
+        bool hasFilePlacement = actions.Any(action => action.Steps.Any(PackFilePlacement.IsFilePlacement));
+        var boxes = new List<(PackAutoAction Action, int Index, CheckBox Box)>();
+        if (hasFilePlacement)
         {
-            var box = new CheckBox { IsChecked = true, Tag = action.Name };
-            var content = new StackPanel { Spacing = 2 };
-            content.Children.Add(new TextBlock
+            panel.Children.Add(new TextBlock
             {
-                Text = action.Name + (action.RunOnLaunch ? "　（每次启动前自动检查）" : string.Empty),
+                Text = "文件投放",
                 FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                TextWrapping = TextWrapping.Wrap,
             });
-
-            int index = 1;
-            foreach (PackActionStep step in action.Steps)
+            AddGroups(filePlacement: true);
+            if (actions.Any(action => action.Steps.Any(step => !PackFilePlacement.IsFilePlacement(step))))
             {
-                bool highRisk = PackActionDescriber.IsHighRisk(step);
-                var stepText = new TextBlock
+                panel.Children.Add(new TextBlock
                 {
-                    Text = $"{index}. {(highRisk ? "⚠ " : string.Empty)}{PackActionDescriber.Describe(step, packRoot)}",
+                    Text = "其他动作",
+                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                });
+            }
+        }
+        AddGroups(filePlacement: false);
+
+        void AddGroups(bool filePlacement)
+        {
+            foreach (PackAutoAction action in actions)
+            {
+                int[] indices = Enumerable.Range(0, action.Steps.Count)
+                    .Where(index => PackFilePlacement.IsFilePlacement(action.Steps[index]) == filePlacement).ToArray();
+                if (indices.Length == 0) continue;
+
+                panel.Children.Add(new TextBlock
+                {
+                    Text = action.Name + (action.RunOnLaunch ? "　（每次启动前自动检查）" : string.Empty),
+                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                     TextWrapping = TextWrapping.Wrap,
-                };
-                if (highRisk)
-                {
-                    stepText.Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["SystemFillColorCriticalBrush"];
-                }
+                });
+                foreach (int index in indices) AddStep(action, index);
+            }
+        }
 
-                content.Children.Add(stepText);
-
-                foreach (string detail in PackActionDescriber.HighRiskDetails(step, packRoot))
-                {
-                    content.Children.Add(new TextBlock
-                    {
-                        Text = "　　· " + detail,
-                        Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["SystemFillColorCriticalBrush"],
-                        TextWrapping = TextWrapping.Wrap,
-                    });
-                }
-
-                index++;
+        void AddStep(PackAutoAction action, int index)
+        {
+            PackActionStep step = action.Steps[index];
+            bool highRisk = PackActionDescriber.IsHighRisk(step);
+            var content = new StackPanel { Spacing = 2 };
+            var stepText = new TextBlock
+            {
+                Text = $"{index + 1}. {(highRisk ? "⚠ " : string.Empty)}{PackActionDescriber.Describe(step, packRoot)}",
+                TextWrapping = TextWrapping.Wrap,
+            };
+            if (highRisk)
+            {
+                stepText.Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["SystemFillColorCriticalBrush"];
             }
 
-            box.Content = content;
-            boxes.Add(box);
+            content.Children.Add(stepText);
+
+            foreach (string detail in PackActionDescriber.HighRiskDetails(step, packRoot))
+            {
+                content.Children.Add(new TextBlock
+                {
+                    Text = "　　· " + detail,
+                    Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["SystemFillColorCriticalBrush"],
+                    TextWrapping = TextWrapping.Wrap,
+                });
+            }
+
+            var box = new CheckBox { IsChecked = true, Content = content, HorizontalContentAlignment = HorizontalAlignment.Stretch };
+            boxes.Add((action, index, box));
             panel.Children.Add(box);
         }
 
+        var delay = new ConfirmationDelay(seconds: hasFilePlacement ? 5 : 3);
+        double width = Math.Min(728, Math.Max(1, xamlRoot.Size.Width - 32));
         var scroll = new ScrollViewer { Content = panel, MaxHeight = 420 };
         var dialog = new ContentDialog
         {
             XamlRoot = xamlRoot,
             Title = "覆盖包动作确认",
             Content = scroll,
-            PrimaryButtonText = "启用勾选的",
+            PrimaryButtonText = $"应用（{delay.RemainingSeconds} 秒）",
+            IsPrimaryButtonEnabled = false,
             SecondaryButtonText = "全部不要",
             CloseButtonText = "下次再说",
             DefaultButton = ContentDialogButton.Primary,
-            MaxWidth = 560,
+            Width = width,
         };
+        dialog.Resources["ContentDialogMinWidth"] = width;
+        dialog.Resources["ContentDialogMaxWidth"] = width;
 
-        ContentDialogResult result = await dialog.ShowAsync();
-        return result switch
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+        void UpdateCountdown()
         {
-            ContentDialogResult.Primary => boxes.Where(b => b.IsChecked != true).Select(b => (string)b.Tag!).ToList(),
-            ContentDialogResult.Secondary => actions.Select(a => a.Name).ToList(),
-            _ => null,
-        };
+            dialog.IsPrimaryButtonEnabled = delay.CanApply;
+            dialog.PrimaryButtonText = delay.CanApply ? "应用" : $"应用（{delay.RemainingSeconds} 秒）";
+            if (delay.CanApply) timer.Stop();
+        }
+        timer.Tick += (_, _) => UpdateCountdown();
+        dialog.Opened += (_, _) => { delay.Start(); UpdateCountdown(); timer.Start(); };
+        dialog.Closed += (_, _) => timer.Stop();
+        dialog.PrimaryButtonClick += (_, args) => { if (!delay.CanApply) args.Cancel = true; };
+        ContentDialogResult result;
+        try { result = await dialog.ShowAsync(); }
+        finally { timer.Stop(); }
+        if (result == ContentDialogResult.None) return null;
+        bool Declined((PackAutoAction Action, int Index, CheckBox Box) row) =>
+            result == ContentDialogResult.Secondary || row.Box.IsChecked != true;
+        return new PackStepSelection(
+            new(actions.Where(action => boxes.Where(row => ReferenceEquals(row.Action, action)).All(Declined))
+                .Select(action => action.Name), StringComparer.Ordinal),
+            new(boxes.Where(Declined).Select(row => PackStepSelection.Key(row.Action, row.Index)), StringComparer.Ordinal));
     }
 }
 
@@ -155,22 +199,21 @@ public static class PackActionExecutor
     }
 
     /// <summary>逐个执行没被禁用的动作，返回每个动作的一行摘要</summary>
-    public static async Task<List<string>> RunAsync(
-        IEnumerable<PackAutoAction> actions, IReadOnlySet<string> disabled, LauncherActionContext context)
+    public static async Task<List<PackActionOncePolicy.ExecutionResult>> RunAsync(
+        IEnumerable<PackAutoAction> actions, PackStepSelection selection, LauncherActionContext context)
     {
-        var results = new List<string>();
         List<PackActionOncePolicy.ExecutionResult> batch = await PackActionOncePolicy.RunBatchAsync(
-            actions.Where(action => !disabled.Contains(action.Name)),
+            actions.Where(selection.HasEnabledSteps),
             async action =>
             {
                 var result = await LauncherActionRunner.RunResultAsync(action, context, isPackAction: true);
                 return result with { Summary = $"「{action.Name}」：{result.Summary}" };
             });
-        foreach (var result in batch) results.Add(result.Summary);
-
-        return results;
+        return batch;
     }
 }
+
+public sealed record PackImportActionResult(string Summary, bool HasFailures = false);
 
 /// <summary>
 /// 导入覆盖包后的「动作一并办掉」：扫所有已装游戏的包目录，auto.json 还没同意过的
@@ -180,25 +223,27 @@ public static class PackActionExecutor
 /// 游戏已装但 cache\games\ 目录还没生成（全新便携包首导）时，安装器把 GamePack 暂存在
 /// .pending-gamepacks\&lt;hint&gt; —— 这里按「已装游戏」反查暂存并先铺进包目录，
 /// 保证弹窗在导入当场就弹，不用等插件页 / 启动。游戏真没装的不管：游戏出现后插件页兜底。
-/// 没有 auto.json 的旧包自然走不到这里，行为不变。
+/// 导入时先绑定游戏 INI，再独立确认 auto.json；没有动作或暂不执行动作也能找到插件。
 /// </para>
 /// </summary>
 public static class OverlayPackActionPrompter
 {
     private static readonly ILogger _logger = AppConfig.GetLogger<GamePluginPage>();
 
-    /// <returns>执行结果汇总（没有待办 / 用户都点了「下次再说」= 空串）</returns>
-    public static async Task<string> PromptAndRunAsync(XamlRoot xamlRoot, ShadeHost? host, Action<string>? report,
+    /// <returns>结构化执行结果；没有待办或全部延后时摘要为空。</returns>
+    public static async Task<PackImportActionResult> PromptAndRunAsync(XamlRoot xamlRoot, ShadeHost? host, Action<string>? report,
         IReadOnlyCollection<string>? refreshGameHints = null, bool refreshReimportedPack = false)
     {
         // 按 auto.json 内容 hash 分组：同一份包内容（多个服共用一份）只弹一次窗
         var groups = new Dictionary<string, (string PackRoot, string Hash, List<PackAutoAction> Actions,
             List<(GameId Id, GameEntry Entry, PackAutoActionSnapshot Snapshot)> Games)>();
+        var summaries = new List<string>();
+        bool hasFailures = false;
 
         string cacheRoot = AppConfig.CacheRoot;
         if (string.IsNullOrWhiteSpace(cacheRoot))
         {
-            return string.Empty;
+            return new(string.Empty);
         }
 
         try
@@ -242,16 +287,46 @@ public static class OverlayPackActionPrompter
 
                 if (refreshReimportedPack && refreshGameHints is { Count: > 0 })
                 {
-                    // A successful second import of the same GamePack is a new
-                    // user-authorized batch, even when auto.json has the same hash.
-                    PackOnceLedger.ResetForReimport(packRoot);
+                    // 安装器已在完整目录提交时刷新 once 与应用批次。
+                    // 这里不能提前清账：pending 迁移失败必须保留旧批次的执行记录。
                     PackActionConsent.ResetForReimport(gameKey);
                     _logger.LogInformation("覆盖包重新导入：已刷新 {Game} 的 auto.json 同意和 once 账本", gameKey);
                 }
 
                 // 暂存的 GamePack 先铺进包目录（同 GameAddonPackService.Sync 的暂存逻辑）：
                 // 全新实例导入时 cache\games\ 还没有这个游戏的目录，不铺的话弹窗永远不会在导入当场弹
-                PlacePendingGamePacks(cacheRoot, gameKey, packRoot);
+                try { await Task.Run(() => PackPendingMigration.PlaceMatching(cacheRoot, gameKey)); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+                {
+                    _logger.LogWarning(ex, "Place pending pack before consent ({Game})", gameKey);
+                    summaries.Add($"【{entry.DisplayName}】暂存覆盖包迁移失败，未执行动作：{ex.Message}");
+                    hasFailures = true;
+                    continue;
+                }
+
+                if (refreshReimportedPack && GameAddonPackUserContent.HasAny(packRoot))
+                {
+                    try
+                    {
+                        // 拖入已授权安装与路径绑定；auto.json 的授权只控制额外动作。
+                        // 必须放在读取/分组动作之前，无 auto.json、已同意、延后执行都要绑定。
+                        string boundAddonPath = await Task.Run(() =>
+                        {
+                            string addonDirectory = GameAddonPackService.Sync(id, null, host)
+                                ?? throw new IOException("无法铺设覆盖包插件目录，请检查当前 ReShade 宿主。");
+                            return GamePackIniBinding.Bind(entry, host, addonDirectory);
+                        });
+                        _logger.LogInformation("覆盖包导入已绑定 {Game}：{Ini} → {AddonPath}", gameKey, entry.ReShadeIniPath, boundAddonPath);
+                        summaries.Add($"【{entry.DisplayName}】已绑定 ReShade.ini 的 AddonPath → {boundAddonPath}");
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "Bind imported pack before actions ({Game})", gameKey);
+                        summaries.Add($"【{entry.DisplayName}】覆盖包文件已安装，但 INI 绑定失败：{ex.Message}");
+                        hasFailures = true;
+                        continue;
+                    }
+                }
 
                 PackAutoActionSnapshot? snapshot = PackAutoActionSnapshot.TryLoad(packRoot);
                 if (snapshot is null)
@@ -277,35 +352,36 @@ public static class OverlayPackActionPrompter
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Scan pack actions on import");
-            return string.Empty;
+            summaries.Add("扫描覆盖包动作失败，未继续执行：" + ex.Message);
+            return new(string.Join("\n\n", summaries), true);
         }
 
         if (groups.Count == 0)
         {
-            return string.Empty;
+            return new(string.Join("\n\n", summaries), hasFailures);
         }
 
-        var summaries = new List<string>();
         foreach (var (packRoot, hash, actions, games) in groups.Values)
         {
             string gameNames = string.Join("、", games.Select(g => g.Entry.DisplayName));
-            List<string>? disabled;
+            PackStepSelection? selection;
             try
             {
-                disabled = await PackActionConsentDialog.ShowAsync(xamlRoot, packRoot, actions, gameNames);
+                selection = await PackActionConsentDialog.ShowAsync(xamlRoot, packRoot, actions, gameNames);
             }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "Pack action consent prompt on import");
+                summaries.Add($"【{gameNames}】动作确认失败，未执行：{ex.Message}");
+                hasFailures = true;
                 continue;
             }
 
-            if (disabled is null)
+            if (selection is null)
             {
                 continue;   // 下次再说：不记同意，插件页仅显示显式确认入口
             }
 
-            var disabledSet = new HashSet<string>(disabled, StringComparer.Ordinal);
             foreach ((GameId id, GameEntry entry, PackAutoActionSnapshot snapshot) in games)
             {
                 try
@@ -315,9 +391,14 @@ public static class OverlayPackActionPrompter
                     if (snapshot.Hash != hash || !snapshot.IsCurrent(gamePackRoot))
                     {
                         summaries.Add($"【{entry.DisplayName}】包内容已变化，需显式重新确认；未执行。");
+                        hasFailures = true;
                         continue;
                     }
-                    PackActionConsent.Save(id.GameBiz.Value, hash, disabled);
+                    PackActionConsent.Save(id.GameBiz.Value, hash, selection);
+
+                    // 首次安装必须先取得可用目标；失败时停在副作用/once reservation 之前。
+                    GameLaunchIniPreparation.EnsurePackActionTarget(entry, host,
+                        snapshot.LoadActions().Where(selection.HasEnabledSteps), selection.IsEnabled);
 
                     // 先把这个游戏的 ini 定向好、包 Addons 铺好，再跑动作：
                     // set_addons 按 AddonPath 目录扫文件写 [ADDON] DisabledAddons，
@@ -325,7 +406,8 @@ public static class OverlayPackActionPrompter
                     // （once 记账一立，状态就定格在「全开」——崩铁 mfgunlock 事故）
                     try
                     {
-                        GameIniBootstrap.Ensure(entry, host, GameLauncher.GameLauncherService.UsesGenshinFinalDx12(id));
+                        bool finalDx12 = GameLauncher.GameLauncherService.UsesGenshinFinalDx12(id);
+                        await Task.Run(() => GameIniBootstrap.Ensure(entry, host, finalDx12));
                     }
                     catch (Exception ex)
                     {
@@ -334,7 +416,7 @@ public static class OverlayPackActionPrompter
 
                     try
                     {
-                        GameAddonPackService.Sync(id, entry, host);
+                        await Task.Run(() => GameAddonPackService.Sync(id, entry, host));
                     }
                     catch (Exception ex)
                     {
@@ -343,71 +425,29 @@ public static class OverlayPackActionPrompter
 
                     LauncherActionContext context = PackActionExecutor.BuildContext(
                         id, entry, host, gamePackRoot, xamlRoot, interactive: true, report, snapshot);
-                    List<string> results = await PackActionExecutor.RunAsync(snapshot.LoadActions(), disabledSet, context);
+                    List<PackActionOncePolicy.ExecutionResult> results = await PackActionExecutor.RunAsync(snapshot.LoadActions(), selection, context);
+                    hasFailures |= results.Any(result => result.Blocked);
+
+                    // auto.json 可能在最后一步写入旧的相对 AddonPath。覆盖包导入的最终状态
+                    // 必须仍然指向本游戏的专属包，否则插件文件虽已落盘，游戏页会扫描到空目录。
+                    string boundAddonPath = await Task.Run(() => GamePackIniBinding.Bind(entry, host,
+                        GameAddonPack.AddonDirectory(cacheRoot, id.GameBiz.Value)));
+                    _logger.LogInformation("覆盖包动作后已复核绑定 {Game}：{Ini} → {AddonPath}", id.GameBiz.Value, entry.ReShadeIniPath, boundAddonPath);
                     if (results.Count > 0)
                     {
-                        summaries.Add($"【{entry.DisplayName}】\n" + string.Join("\n", results));
+                        summaries.Add($"【{entry.DisplayName}】\n" + string.Join("\n", results.Select(result => result.Summary)));
                     }
                 }
                 catch (Exception ex)
                 {
                     _logger.LogWarning(ex, "Run pack actions on import for {Game}", id.GameBiz.Value);
                     summaries.Add($"【{entry.DisplayName}】执行失败：{ex.Message}");
+                    hasFailures = true;
                 }
             }
         }
 
-        return string.Join("\n\n", summaries);
+        return new(string.Join("\n\n", summaries), hasFailures);
     }
 
-    /// <summary>
-    /// 把 .pending-gamepacks\&lt;hint&gt; 里 hint 前缀匹配这个游戏键的暂存 GamePack 铺进包目录
-    /// （与 GameAddonPackService.Sync 的暂存铺放同一逻辑，铺完删除暂存）。
-    /// </summary>
-    private static void PlacePendingGamePacks(string cacheRoot, string gameKey, string packRoot)
-    {
-        try
-        {
-            string pendingRoot = Path.Combine(cacheRoot, "games", ".pending-gamepacks");
-            if (!Directory.Exists(pendingRoot))
-            {
-                return;
-            }
-
-            foreach (string hintDir in Directory.EnumerateDirectories(pendingRoot))
-            {
-                string hint = Path.GetFileName(hintDir);
-                if (!gameKey.StartsWith(hint, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                Directory.CreateDirectory(packRoot);
-                foreach (string pendingFile in Directory.EnumerateFiles(hintDir))
-                {
-                    try
-                    {
-                        File.Copy(pendingFile, Path.Combine(packRoot, Path.GetFileName(pendingFile)), overwrite: true);
-                    }
-                    catch
-                    {
-                        // 占用中下轮再铺
-                    }
-                }
-
-                try
-                {
-                    Directory.Delete(hintDir, recursive: true);
-                }
-                catch
-                {
-                    // 删不掉就留着，下次再清
-                }
-            }
-        }
-        catch
-        {
-            // 暂存铺放只是增强，不挡主流程
-        }
-    }
 }

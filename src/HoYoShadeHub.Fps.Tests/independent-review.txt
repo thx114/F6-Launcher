@@ -1,0 +1,22 @@
+REVIEW_BODY_RECEIVED_20261106
+
+**No blocking P1/P2 findings in the four reviewed files.** This was a source-only review; no files were changed, builds/tests executed, games started, or external configuration inspected.
+
+The ownership paths appear sound:
+
+- Attach/Dispose are serialized where resources are installed and loop ownership is published. Attach’s `finally` records completion before retirement can release anything. SetTarget uses the same lifetime gate. See [FpsUnlocker.cs:72](D:/CODE/HoyoDLSS5/src/HoYoShadeHub/Features/GameLauncher/FpsUnlocker.cs:72), [FpsUnlocker.cs:96](D:/CODE/HoyoDLSS5/src/HoYoShadeHub/Features/GameLauncher/FpsUnlocker.cs:96), and [FpsUnlocker.cs:196](D:/CODE/HoyoDLSS5/src/HoYoShadeHub/Features/GameLauncher/FpsUnlocker.cs:196).
+- Retirement waits for both Attach completion and the actual local loop task. Once a thread has started, process timeout, process `WAIT_FAILED`, thread timeout, thread signal, and thread `WAIT_FAILED` all preserve ownership. Only the original process HANDLE becoming signaled permits cleanup. See [FpsRemoteLifetime.cs:152](D:/CODE/HoyoDLSS5/src/HoYoShadeHub/Features/GameLauncher/FpsRemoteLifetime.cs:152).
+- Partial initialization writes, flush failure, and thread-start failure stop installation. Successful thread creation is recorded before subsequent managed scheduling can fail. Failed remote free or handle close preserves the outstanding resource for retry; completed cleanup stages are not repeated. See [FpsRemoteLifetime.cs:69](D:/CODE/HoyoDLSS5/src/HoYoShadeHub/Features/GameLauncher/FpsRemoteLifetime.cs:69) and [FpsRemoteLifetime.cs:185](D:/CODE/HoyoDLSS5/src/HoYoShadeHub/Features/GameLauncher/FpsRemoteLifetime.cs:185).
+- The native adapter requests synchronization access, uses zero-timeout waits, and performs cleanup through retained handles rather than reopening a PID. See [FpsRemoteLifetimeNative.cs:28](D:/CODE/HoyoDLSS5/src/HoYoShadeHub/Features/GameLauncher/FpsRemoteLifetimeNative.cs:28).
+- The retirement dictionary strongly roots owners before cancellation. Pump exceptions retain the registration for retry. I found no lock-order inversion: drain releases the registry lock before awaiting, and the pump releases the owner gate before removing its registration. See [FpsRemoteLifetime.cs:101](D:/CODE/HoyoDLSS5/src/HoYoShadeHub/Features/GameLauncher/FpsRemoteLifetime.cs:101).
+
+**API boundary:** `HasPendingRetirements` describes registered retirements only. `DrainRetirementsAsync` is not a barrier against future Attach/Retire activity; it can return after observing an empty registry. Shutdown callers must stop producers and retire active instances first. Those callers were outside this review.
+
+Meaningful test gaps:
+
+- [Program.cs:142](D:/CODE/HoyoDLSS5/src/HoYoShadeHub.Fps.Tests/Program.cs:142) manually throws after `owner.Install`; it does not exercise the real `AttachAsync` exception/finally path between successful installation and loop publication.
+- [Program.cs:157](D:/CODE/HoyoDLSS5/src/HoYoShadeHub.Fps.Tests/Program.cs:157) rejects every close, exercising thread-close failure first. Add process-close-only failure after successful thread close and slot release; verify retained process ownership, pending registration, and retry without duplicate cleanup.
+- [Program.cs:191](D:/CODE/HoyoDLSS5/src/HoYoShadeHub.Fps.Tests/Program.cs:191) can retain its local owner through JIT lifetime extension. A non-inlined factory returning only a weak reference would make the registry-root assertion stronger; also verify collection after drain.
+- Add deterministic multi-owner drain/publication tests and simultaneous Attach/SetTarget/Dispose around thread creation. Existing concurrency cases test these relationships separately.
+
+The **shellcode audit boundary** was the embedded 416-byte fallback and `BuildShellcode` patches in [FpsUnlocker.cs:49](D:/CODE/HoyoDLSS5/src/HoYoShadeHub/Features/GameLauncher/FpsUnlocker.cs:49) and [FpsUnlocker.cs:214](D:/CODE/HoyoDLSS5/src/HoYoShadeHub/Features/GameLauncher/FpsUnlocker.cs:214). I traced entry/loop `0x50–0xBE`, the patched writer `0x110–0x122`, and failure handling `0x130–0x16B`. PID is read once at entry; the failure patch writes `EB 21` at `0x80` and resumes at `0xA3`, continuing Sleep/write. **PID zero is not a stop protocol.** Downloaded payloads, hook users, complete ABI correctness, and runtime execution were not audited; no global quiescence guarantee can be inferred.

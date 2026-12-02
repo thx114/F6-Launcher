@@ -1,11 +1,40 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace HoYoShadeHub.Helpers;
 
 internal static class PortableUpdatePolicy
 {
+    // Installation and retirement share one lock, including the final version.ini switch.
+    internal static FileStream? TryAcquireMaintenance(string root)
+    {
+        string directory = GetArchiveTarget(root, ".hysx");
+        Directory.CreateDirectory(directory);
+        string path = GetArchiveTarget(root, ".hysx/portable-maintenance.lock");
+        try
+        {
+            return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (IOException ex) when ((ex.HResult & 0xFFFF) is 32 or 33)
+        {
+            return null;
+        }
+    }
+
+    internal static async Task<FileStream> AcquireMaintenanceAsync(string root, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            FileStream? lease = TryAcquireMaintenance(root);
+            if (lease is not null) return lease;
+            await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     internal static string GetArchiveTarget(string root, string entryName)
     {
         string relative = entryName.Replace('\\', '/');
@@ -56,9 +85,9 @@ internal static class PortableUpdatePolicy
 
         string[] parts = relative.Replace('\\', '/').Split('/');
         if (parts.Length != 2 || !parts[0].StartsWith("app-", StringComparison.OrdinalIgnoreCase)
-            || parts[0].Length <= 4 || !parts[1].Equals("HoYoShadeHub.exe", StringComparison.OrdinalIgnoreCase))
+            || parts[0].Length <= 4 || !(parts[1].Equals("F6Launcher.exe", StringComparison.OrdinalIgnoreCase) || parts[1].Equals("HoYoShadeHub.exe", StringComparison.OrdinalIgnoreCase)))
         {
-            throw new InvalidDataException("version.ini must point to app-*/HoYoShadeHub.exe.");
+            throw new InvalidDataException("version.ini must point to app-*/F6Launcher.exe (or the legacy HoYoShadeHub.exe).");
         }
 
         return GetArchiveTarget(root, relative);

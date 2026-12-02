@@ -1,0 +1,26 @@
+[
+  {
+    "Path": "D:\\CODE\\HoyoDLSS5\\src\\HoYoShadeHub\\Features\\GameLauncher\\FpsUnlocker.cs",
+    "Hash": "764289E448BD9DB661E8220ECD83670A538B8DA111674CC2214A0BBE00530E0E"
+  },
+  {
+    "Path": "D:\\CODE\\HoyoDLSS5\\src\\HoYoShadeHub\\Features\\GameLauncher\\FpsRemoteLifetime.cs",
+    "Hash": "2BEB2E20CFF00E883C3AA3168332DF56E4B86A6E298F662EF091F10155DF7936"
+  },
+  {
+    "Path": "D:\\CODE\\HoyoDLSS5\\src\\HoYoShadeHub\\Features\\GameLauncher\\FpsRemoteLifetimeNative.cs",
+    "Hash": "0F35E7D4166831C4BFEBAF4DE035274ACC771757A9EE87860A1470B2ACC8FF59"
+  },
+  {
+    "Path": "D:\\CODE\\HoyoDLSS5\\src\\HoYoShadeHub.Fps.Tests\\HoYoShadeHub.Fps.Tests.csproj",
+    "Hash": "F7DC0862FA2D5BC87CFCFB8D336610AF259050298C485F29FD05A3169A856E59"
+  },
+  {
+    "Path": "D:\\CODE\\HoyoDLSS5\\src\\HoYoShadeHub.Fps.Tests\\Program.cs",
+    "Hash": "4B206333E36F5B305D08B50DCA02008C29BAA45BE8C63794DC2840A9E97930B1"
+  },
+  {
+    "Path": "D:\\CODE\\HoyoDLSS5\\src\\HoYoShadeHub.Fps.Tests\\GuardStub.cs",
+    "Hash": "8E6170212ED387CC8BB1567AAF16E73175A34EC8395CAA3AFB61C652A99A377B"
+  }
+]

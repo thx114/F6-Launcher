@@ -70,18 +70,7 @@ internal static class GameAddonPackService
         // 游戏一出现（Sync 在启动/插件页时都会跑）就把它铺进包目录，随后的动作确认框才能弹出。
         try
         {
-            string pendingRoot = Path.Combine(cacheRoot, "games", ".pending-gamepacks");
-            if (Directory.Exists(pendingRoot))
-            {
-                foreach (string hintDir in Directory.EnumerateDirectories(pendingRoot))
-                {
-                    string hint = Path.GetFileName(hintDir);
-                    if (!gameKey.StartsWith(hint, StringComparison.OrdinalIgnoreCase))
-                        continue;
-                    if (!PackPendingMigration.TryMigrate(hintDir, packDirectory, out string? error))
-                        throw new IOException("Pending 覆盖包迁移未完成；源内容保留：" + error);
-                }
-            }
+            PackPendingMigration.PlaceMatching(cacheRoot, gameKey);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -120,9 +109,9 @@ internal static class GameAddonPackService
             return null;
         }
 
-        if (nrVersion is not null)
+        string? nrSource = nrVersion is null ? null : NrRuntimeLibrary.VersionFile(cacheRoot, nrVersion);
+        if (nrSource is not null)
         {
-            string nrSource = NrRuntimeLibrary.VersionFile(cacheRoot, nrVersion);
             string[] nrTargets = entries.Where(e => HysxFileLink.IsNeuralRuntime(e.FileName))
                 .Select(e => e.FileName).Append(NrRuntimeLibrary.FileName).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             entries.RemoveAll(e => HysxFileLink.IsNeuralRuntime(e.FileName));
@@ -137,30 +126,23 @@ internal static class GameAddonPackService
         string identity = GameAddonPack.ComputeIdentity(gameKey, entries, selectionPairs);
         GameAddonPack.Sync(addonsDirectory, entries, selectionPairs, identity, preserveSettings);
 
-        if (nrVersion is not null)
+        if (nrSource is not null)
         {
-            string source = NrRuntimeLibrary.VersionFile(cacheRoot, nrVersion);
-            HysxFileLink.LinkNeuralRuntime(source, Path.Combine(addonsDirectory, NrRuntimeLibrary.FileName));
             // 已存在的插件子目录也绑定相同版本。
-            foreach (string nrFile in Directory.EnumerateFiles(addonsDirectory, NrRuntimeLibrary.FileName, SearchOption.AllDirectories))
-                HysxFileLink.LinkNeuralRuntime(source, nrFile);
+            foreach (string nrFile in Directory.EnumerateFiles(addonsDirectory, NrRuntimeLibrary.FileName, SearchOption.AllDirectories)
+                .Append(Path.Combine(addonsDirectory, NrRuntimeLibrary.FileName)).Distinct(StringComparer.OrdinalIgnoreCase))
+                HysxFileLink.LinkNeuralRuntime(nrSource, nrFile);
         }
 
         // 包 presets\ 随同步进 DLSS5-Presets（启动路径 GameIniBootstrap 也会再做一次兜底）
         if (!preserveSettings)
             GameAddonPackUserContent.SyncPresets(packDirectory, addonsDirectory);
 
-        if (iniPath is not null)
+        if (entry is not null)
         {
             try
             {
-                ReShadeProfile profile = ReShadeProfile.Load(iniPath);
-                string full = Path.GetFullPath(addonsDirectory);
-                if (!string.Equals(profile.AddonPath, full, StringComparison.OrdinalIgnoreCase))
-                {
-                    profile.SetAddonPath(full);
-                    profile.Save();
-                }
+                GamePackIniBinding.Bind(entry, host, addonsDirectory);
             }
             catch
             {

@@ -105,15 +105,6 @@
                                Style="{ThemeResource CaptionTextBlockStyle}"
                                Text="正在检测 HoYoShade…"
                                TextTrimming="CharacterEllipsis" />
-                    <!--  提权窗口收不到 OLE 拖放，走的是 shell 的 WM_DROPFILES：
-                          它只在松手那一刻来消息，没有拖动过程中的悬浮高亮，所以这句提示得常驻写出来  -->
-                    <TextBlock Grid.Row="1"
-                               Grid.Column="0"
-                               Grid.ColumnSpan="2"
-                               Foreground="{ThemeResource TextFillColorTertiaryBrush}"
-                               Style="{ThemeResource CaptionTextBlockStyle}"
-                               Text="支持把 .zip 包 / .addon64 / .addon32 / .dll 直接拖进窗口安装（松手即装，拖动过程中不会有高亮提示）"
-                               TextWrapping="Wrap" />
                 </Grid>
 
                 <StackPanel Grid.Column="1"
@@ -319,7 +310,7 @@
                                                          Visibility="{x:Bind BusyVisibility}"
                                                          Value="{x:Bind ProgressPercent}" />
 
-                                            <StackPanel x:Name="CardExpandedArea" Spacing="6" Visibility="{x:Bind ExpandedVisibility}">
+                                            <StackPanel x:Name="CardExpandedArea" Spacing="6" x:Load="{x:Bind IsExpanded, Mode=OneWay}">
                                                 <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                            Style="{ThemeResource CaptionTextBlockStyle}"
                                                            Text="{x:Bind Description}"
@@ -367,7 +358,7 @@
                                                                         Click="Button_LocalizeRow_Click"
                                                                         Style="{StaticResource CatalogRowButtonStyle}"
                                                                         ToolTipService.ToolTip="{x:Bind LocalizeButtonTooltip, Mode=OneWay}"
-                                                                        Visibility="{x:Bind CanLocalizeVisibility}">
+                                                                        Visibility="{x:Bind CanLocalizeVisibility, Mode=OneWay}">
                                                                     <TextBlock FontSize="12" Text="{x:Bind LocalizeButtonText, Mode=OneWay}" />
                                                                 </Button>
                                                                 <Button MinWidth="0"
@@ -553,7 +544,7 @@
                                                 </Grid>
                                             </Button>
 
-                                            <StackPanel x:Name="CardExpandedArea" Spacing="6" Visibility="{x:Bind ExpandedVisibility}">
+                                            <StackPanel x:Name="CardExpandedArea" Spacing="6" x:Load="{x:Bind IsExpanded, Mode=OneWay}">
                                                 <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                            Style="{ThemeResource CaptionTextBlockStyle}"
                                                            Text="{x:Bind Description}"
@@ -608,7 +599,7 @@
             </Grid>
 
             <!--  ===================== OptiScaler =====================  -->
-            <Grid x:Name="Grid_OptiScaler" Visibility="Collapsed">
+            <Grid x:Name="Grid_OptiScaler" x:DeferLoadStrategy="Lazy" Visibility="Collapsed">
                 <ScrollViewer Padding="0,0,6,0">
                     <StackPanel Spacing="6">
 
@@ -622,7 +613,7 @@
                                                     <MenuFlyoutItem Icon="Rename" Click="MenuFlyout_RenameOptiScalerBuild_Click" Text="重命名（显示名 / 版本号）" />
                                                     <MenuFlyoutItem Icon="OpenFile" Click="MenuFlyout_OpenOptiScalerBuildFolder_Click" Text="打开目录" />
                                                     <MenuFlyoutSeparator />
-                                                    <MenuFlyoutItem Icon="Delete" Click="MenuFlyout_DeleteOptiScalerBuild_Click" Text="删除这个构建" />
+                                                    <MenuFlyoutItem Icon="Delete" Click="MenuFlyout_DeleteOptiScalerBuild_Click" Text="删除摘要所示版本" />
                                                 </MenuFlyout>
                                             </StackPanel.ContextFlyout>
                                             <!--  标题行：点一下展开 / 收起（默认只占紧凑一行）  -->
@@ -699,25 +690,18 @@
                                                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                                    Style="{ThemeResource CaptionTextBlockStyle}"
                                                                    Text="{x:Bind SummaryText}" />
-                                                        <ToggleSwitch MinWidth="0"
-                                                                      VerticalAlignment="Center"
-                                                                      IsOn="{x:Bind IsGloballyEnabled, Mode=TwoWay}"
-                                                                      OffContent="全局关"
-                                                                      OnContent="全局开"
-                                                                      Toggled="ToggleSwitch_OptiScalerBuildEnabled_Toggled"
-                                                                      ToolTipService.ToolTip="每个构建自己的全局开关：关掉后哪个游戏都用不了这个构建（启动时不注入）" />
                                                     </StackPanel>
                                                 </Grid>
                                             </Button>
 
                                             <!--  展开后：元信息 + 换版本 + 目录 / 删除 / nrdll  -->
-                                            <StackPanel x:Name="CardExpandedArea" Spacing="6" Visibility="{x:Bind ExpandedVisibility}">
+                                            <StackPanel x:Name="CardExpandedArea" Spacing="6" x:Load="{x:Bind IsExpanded, Mode=OneWay}">
                                                 <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                            Style="{ThemeResource CaptionTextBlockStyle}"
                                                            Text="{x:Bind MetaText}"
                                                            TextWrapping="Wrap" />
 
-                                                <!--  需求4：这个来源的已安装版本（每行一个删除），摆在版本下拉上面  -->
+                                                <!-- 同一 Opt 的版本集中管理；开关、目录、重装和删除均按版本生效。 -->
                                                 <ItemsControl ItemsSource="{x:Bind InstalledVersionRows}">
                                                     <ItemsControl.ItemTemplate>
                                                         <DataTemplate x:DataType="local:InstalledOptiScalerVersionRow">
@@ -728,6 +712,16 @@
                                                                 <TextBlock VerticalAlignment="Center"
                                                                            Style="{ThemeResource CaptionTextBlockStyle}"
                                                                            Text="{x:Bind DisplayText}" />
+                                                                <ToggleSwitch MinWidth="0"
+                                                                              VerticalAlignment="Center"
+                                                                              IsOn="{x:Bind IsGloballyEnabled, Mode=TwoWay}"
+                                                                              OffContent="全局关"
+                                                                              OnContent="全局开"
+                                                                              Toggled="ToggleSwitch_OptiScalerBuildEnabled_Toggled"
+                                                                              ToolTipService.ToolTip="只控制这个版本的全局可用性，不改变游戏已选版本" />
+                                                                <Button Padding="8,2"
+                                                                        Click="Button_OpenOptiScalerBuild_Click"
+                                                                        Content="打开目录" />
                                                                 <Border Padding="6,1"
                                                                         VerticalAlignment="Center"
                                                                         Background="{ThemeResource AccentFillColorDefaultBrush}"
@@ -786,7 +780,7 @@
                                                     <Button Click="Button_OpenOptiScalerBuild_Click"
                                                             Content="打开目录"
                                                             IsEnabled="{x:Bind CanOpenFolder}" />
-                                                    <Button Click="Button_DeleteOptiScalerBuild_Click" Content="删除" />
+                                                    <Button Click="Button_DeleteOptiScalerBuild_Click" Content="删除摘要版本" />
                                                 </StackPanel>
 
                                                 <HyperlinkButton Padding="0"
@@ -857,7 +851,7 @@
                                             </Button>
 
                                             <!--  展开后才是完整的可下载卡片  -->
-                                            <StackPanel x:Name="CardExpandedArea" Spacing="6" Visibility="{x:Bind ExpandedVisibility}">
+                                            <StackPanel x:Name="CardExpandedArea" Spacing="6" x:Load="{x:Bind IsExpanded, Mode=OneWay}">
                                                 <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                            Style="{ThemeResource CaptionTextBlockStyle}"
                                                            Text="{x:Bind Description}"
@@ -902,7 +896,7 @@
             </Grid>
 
             <!--  ===================== 模块 =====================  -->
-            <Grid x:Name="Grid_Modules" Visibility="Collapsed">
+            <Grid x:Name="Grid_Modules" x:DeferLoadStrategy="Lazy" Visibility="Collapsed">
                 <ScrollViewer Padding="0,0,6,0">
                     <StackPanel Spacing="6">
                         <!--  顶部按钮：添加 DLL / 打开模块目录 / 刷新  -->
@@ -1057,7 +1051,7 @@
                                                 </StackPanel>
                                             </Grid>
 
-                                            <StackPanel x:Name="CardExpandedArea" Spacing="6" Visibility="{x:Bind ExpandedVisibility}">
+                                            <StackPanel x:Name="CardExpandedArea" Spacing="6" x:Load="{x:Bind IsExpanded, Mode=OneWay}">
                                                 <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                            Style="{ThemeResource CaptionTextBlockStyle}"
                                                            Text="{x:Bind Description}"
@@ -1207,7 +1201,7 @@
                                                 </Grid>
                                             </Button>
 
-                                            <StackPanel x:Name="CardExpandedArea" Spacing="6" Visibility="{x:Bind ExpandedVisibility}">
+                                            <StackPanel x:Name="CardExpandedArea" Spacing="6" x:Load="{x:Bind IsExpanded, Mode=OneWay}">
                                                 <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                            Style="{ThemeResource CaptionTextBlockStyle}"
                                                            Text="{x:Bind Description}"
@@ -1258,6 +1252,14 @@
 
         <!--  底部状态  -->
         <StackPanel Grid.Row="3" Spacing="4">
+            <!-- 目录补全独立于安装/下载状态，页面和已显示卡片保持可交互。 -->
+            <StackPanel x:Name="Panel_CatalogStatus" Orientation="Horizontal" Spacing="8" Visibility="Collapsed">
+                <ProgressRing x:Name="ProgressRing_Catalog" Width="14" Height="14" IsActive="False" />
+                <TextBlock VerticalAlignment="Center"
+                           Style="{ThemeResource CaptionTextBlockStyle}"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                           Text="正在后台补全目录，可继续操作…" />
+            </StackPanel>
             <ProgressBar x:Name="ProgressBar_Overall"
                          Height="3"
                          Maximum="100"

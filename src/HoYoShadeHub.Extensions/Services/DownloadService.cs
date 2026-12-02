@@ -1,7 +1,9 @@
 using HoYoShadeHub.Extensions.Networking;
+using HoYoShadeHub.Core.Networking;
 using System.Net;
 using System.Net.Http;
 using System.Text.Json;
+using System.Diagnostics;
 
 namespace HoYoShadeHub.Extensions.Services;
 
@@ -68,10 +70,14 @@ public sealed class DownloadService
     private const int BufferSize = 81920;
 
     private readonly HttpClient _httpClient;
+    private readonly TimeSpan _headerTimeout;
+    private readonly TimeSpan _readTimeout;
 
-    public DownloadService(HttpClient? httpClient = null)
+    public DownloadService(HttpClient? httpClient = null, TimeSpan? headerTimeout = null, TimeSpan? readTimeout = null)
     {
         _httpClient = httpClient ?? HysxHttp.CreateClient();
+        _headerTimeout = headerTimeout ?? TimeSpan.FromSeconds(30);
+        _readTimeout = readTimeout ?? TimeSpan.FromSeconds(60);
     }
 
     /// <summary>Partial file next to the target, plus sidecar metadata.</summary>
@@ -88,6 +94,8 @@ public sealed class DownloadService
         DownloadPauseToken? pauseToken = null,
         bool allowResume = true)
     {
+        using var transfer = BackgroundOperationActivity.BeginTransfer(Path.GetFileName(targetFile));
+        progress = new TrackedProgress(transfer, progress);
         string? directory = Path.GetDirectoryName(targetFile);
         if (!string.IsNullOrEmpty(directory))
         {
@@ -98,6 +106,48 @@ public sealed class DownloadService
         string partPath = PartPathOf(targetFile);
         string metaPath = PartMetaPathOf(targetFile);
 
+        for (int retries = 0; ; retries++)
+        {
+            try
+            {
+                await TransferAsync(appliedUrl, partPath, metaPath, progress, cancellationToken, pauseToken, allowResume);
+                break;
+            }
+            catch (DownloadInterruptedException) when (retries < 2 && !cancellationToken.IsCancellationRequested)
+            {
+                // Re-read the saved offset and validator after the stream has been disposed.
+                await Task.Delay(TimeSpan.FromMilliseconds(500 * (retries + 1)), cancellationToken);
+                if (pauseToken is not null) await pauseToken.WaitAsync(cancellationToken);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(expectedSha256))
+        {
+            string actual = await HysxUtil.ComputeSha256Async(partPath, cancellationToken);
+            if (!HysxUtil.IsHashEqual(actual, expectedSha256))
+            {
+                DeleteQuietly(partPath);
+                DeleteQuietly(metaPath);
+                throw new InvalidDataException($"sha256 mismatch: expected {expectedSha256}, got {actual}");
+            }
+        }
+
+        // Only publish the file once it is complete and verified.
+        cancellationToken.ThrowIfCancellationRequested();
+        File.Move(partPath, targetFile, overwrite: true);
+        DeleteQuietly(metaPath);
+
+        return new FileInfo(targetFile).Length;
+    }
+
+    private sealed class DownloadInterruptedException(Exception? cause = null)
+        : IOException("下载连接中断，请重试或更换下载线路。", cause);
+
+    private async Task TransferAsync(string appliedUrl, string partPath, string metaPath,
+        IProgress<DownloadProgress>? progress, CancellationToken cancellationToken, DownloadPauseToken? pauseToken,
+        bool allowResume)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
         if (!allowResume)
         {
             DeleteQuietly(partPath);
@@ -145,27 +195,19 @@ public sealed class DownloadService
 
         if (!completed)
         {
-            received = await DownloadFromScratchAsync(
+            await DownloadFromScratchAsync(
                 appliedUrl, partPath, metaPath, progress, cancellationToken, pauseToken);
         }
+    }
 
-        if (!string.IsNullOrWhiteSpace(expectedSha256))
+    private sealed class TrackedProgress(BackgroundOperationActivity.Transfer transfer,
+        IProgress<DownloadProgress>? inner) : IProgress<DownloadProgress>
+    {
+        public void Report(DownloadProgress value)
         {
-            string actual = await HysxUtil.ComputeSha256Async(partPath, cancellationToken);
-            if (!HysxUtil.IsHashEqual(actual, expectedSha256))
-            {
-                DeleteQuietly(partPath);
-                DeleteQuietly(metaPath);
-                throw new InvalidDataException($"sha256 mismatch: expected {expectedSha256}, got {actual}");
-            }
+            transfer.Report(value.BytesReceived, value.TotalBytes);
+            inner?.Report(value);
         }
-
-        // Only publish the file once it is complete and verified.
-        cancellationToken.ThrowIfCancellationRequested();
-        File.Move(partPath, targetFile, overwrite: true);
-        DeleteQuietly(metaPath);
-
-        return new FileInfo(targetFile).Length;
     }
 
     /// <summary>
@@ -195,8 +237,7 @@ public sealed class DownloadService
                 request.Headers.TryAddWithoutValidation("If-Range", knownETag);
             }
 
-            using HttpResponseMessage response = await _httpClient.SendAsync(
-                request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            using HttpResponseMessage response = await SendHeadersAsync(request, cancellationToken);
 
             if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
             {
@@ -256,8 +297,8 @@ public sealed class DownloadService
         CancellationToken cancellationToken,
         DownloadPauseToken? pauseToken)
     {
-        using HttpResponseMessage response = await _httpClient.GetAsync(
-            appliedUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        using var request = new HttpRequestMessage(HttpMethod.Get, appliedUrl);
+        using HttpResponseMessage response = await SendHeadersAsync(request, cancellationToken);
         response.EnsureSuccessStatusCode();
         if (response.StatusCode != HttpStatusCode.OK)
             throw new InvalidDataException("A fresh download requires a complete HTTP 200 response.");
@@ -273,11 +314,22 @@ public sealed class DownloadService
         }
 
         if (total is not null && received != total.Value)
-            throw new InvalidDataException("Download body length does not match Content-Length.");
+            throw new DownloadInterruptedException();
         return received;
     }
 
-    private static async Task<long> PumpAsync(
+    private async Task<HttpResponseMessage> SendHeadersAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(_headerTimeout);
+        try { return await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token); }
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && deadline.IsCancellationRequested)
+        { throw new DownloadInterruptedException(ex); }
+        catch (HttpRequestException ex) when (ex.HttpRequestError is HttpRequestError.ConnectionError or HttpRequestError.ResponseEnded)
+        { throw new DownloadInterruptedException(ex); }
+    }
+
+    private async Task<long> PumpAsync(
         Stream source,
         Stream destination,
         long received,
@@ -287,21 +339,35 @@ public sealed class DownloadService
         DownloadPauseToken? pauseToken)
     {
         byte[] buffer = new byte[BufferSize];
-        int read;
-
-        while ((read = await source.ReadAsync(buffer, cancellationToken)) > 0)
+        long nextProgress = 0;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        while (true)
         {
             if (pauseToken is not null)
             {
                 await pauseToken.WaitAsync(cancellationToken);
             }
-
+            int read;
+            deadline.CancelAfter(_readTimeout);
+            try { read = await source.ReadAsync(buffer, deadline.Token); }
+            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && deadline.IsCancellationRequested)
+            { throw new DownloadInterruptedException(ex); }
+            catch (IOException ex) when (!cancellationToken.IsCancellationRequested)
+            { throw new DownloadInterruptedException(ex); }
+            finally { deadline.CancelAfter(Timeout.InfiniteTimeSpan); }
+            if (read == 0) break;
             await destination.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
             received += read;
-            progress?.Report(new DownloadProgress(received, total));
+            long now = Stopwatch.GetTimestamp();
+            if (now >= nextProgress)
+            {
+                progress?.Report(new DownloadProgress(received, total));
+                nextProgress = now + Stopwatch.Frequency / 10;
+            }
         }
 
         await destination.FlushAsync(cancellationToken);
+        progress?.Report(new DownloadProgress(received, total));
         return received;
     }
 

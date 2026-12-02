@@ -30,7 +30,6 @@ public sealed partial class AboutSetting : PageBase
     {
         this.InitializeComponent();
         DownloadServers = new ObservableCollection<DownloadServerItem>();
-        UpdateDownloadServers();
         
         // Register for language change messages
         WeakReferenceMessenger.Default.Register<LanguageChangedMessage>(this, (r, m) =>
@@ -45,6 +44,11 @@ public sealed partial class AboutSetting : PageBase
             UpdateDownloadServers();
         });
 
+    }
+
+    protected override void OnLoaded()
+    {
+        if (!HasPageOperation) UpdateDownloadServers();
     }
 
     private bool _versionsLoaded;
@@ -98,9 +102,9 @@ public sealed partial class AboutSetting : PageBase
         {
             [-1] = Lang.HoYoShadeDownloadView_Server_AutoSelect,
             [0] = Lang.HoYoShadeDownloadView_Server_GithubDirect,
-            [1] = AppConfig.EnableEch ? "Cloudflare ECH" : Lang.HoYoShadeDownloadView_Server_Cloudflare,
-            [2] = Lang.HoYoShadeDownloadView_Server_TencentCloud,
-            [3] = Lang.HoYoShadeDownloadView_Server_AlibabaCloud,
+
+
+
         }))
         {
             DownloadServers.Add(server);
@@ -128,7 +132,7 @@ public sealed partial class AboutSetting : PageBase
 
         var tasks = serversToUpdate.Select(async server =>
         {
-            long latency = await CloudProxyManager.PingServerAsync(server.ServerIndex, httpClient);
+            long latency = await CloudProxyManager.PingServerCachedAsync(server.ServerIndex, httpClient);
             if (latency >= 0)
             {
                 server.LatencyText = $"{latency}ms";
@@ -309,6 +313,7 @@ public sealed partial class AboutSetting : PageBase
             return;
         }
 
+        using var operation = BeginPageOperation($"更新启动器 {version.Tag}");
         try
         {
             IsGithubRestartVisible = Visibility.Collapsed;
@@ -349,7 +354,7 @@ public sealed partial class AboutSetting : PageBase
     {
         if (!GithubUpdateService.Restart())
         {
-            GithubStatusText = "找不到便携包启动器（HoYoShadeHub.exe），请自己手动重启。";
+            GithubStatusText = "找不到便携包启动器（F6Launcher.exe），请自己手动重启。";
         }
     }
 
@@ -397,7 +402,7 @@ public sealed partial class AboutSetting : PageBase
             // If AutoSelect (-1), we can just try Cloudflare (1) for metadata check.
             if (serverIndex == -1)
             {
-                proxyUrl = LauncherUpdateProxyManager.GetProxyUrl(1); // Default to Cloudflare for metadata
+                proxyUrl = null; // Direct fork-owned metadata.
             }
             
             // Pass proxy URL to CheckUpdateAsync

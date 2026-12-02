@@ -1,4 +1,4 @@
-﻿using HoYoShadeHub.Core;
+using HoYoShadeHub.Core;
 using HoYoShadeHub.Core.HoYoPlay;
 using HoYoShadeHub.Extensions.Diagnostics;
 using HoYoShadeHub.Extensions.Games;
@@ -45,20 +45,13 @@ internal sealed class GameSessionLogCollector
     private static readonly ConcurrentDictionary<int, GameSessionLogCollector> Active = new();
 
     /// <summary>会话目录名形状：<c>yyyyMMdd-HHmmss_进程名_pid</c>。清理旧会话时只认这个形状。</summary>
-    private static readonly Regex SessionFolderPattern = new(@"^\d{8}-\d{6}_.+_\d+$", RegexOptions.Compiled);
+    private static readonly Regex SessionFolderPattern = new(@"^\d{8}-\d{6}_.+_(?<pid>\d+)(?:-\d+)?$", RegexOptions.Compiled);
 
     /// <summary>保留最近多少局（含正在建的这一局）。超出的按名字（=时间）倒序删掉。</summary>
-    private const int KeepSessions = 15;
+    private const int KeepSessions = 10;
 
     /// <summary>单个文件最多抄多少字节；超了只抄末尾这一段（日志看尾部最有价值）。</summary>
     private const long MaxCopyBytes = 16L * 1024 * 1024;
-
-    /// <summary>所有会话加起来最多占多少磁盘；超了继续从最旧的删。</summary>
-    private const long MaxTotalBytes = 256L * 1024 * 1024;
-
-    // Streamline can emit one minidump per failed Present. Keep a bounded set in
-    // the session artifact so a dump storm cannot consume the whole log quota.
-    private const int MaxOptiScalerDumpsPerSession = 4;
 
     private const string ManifestName = "session.txt";
 
@@ -72,12 +65,13 @@ internal sealed class GameSessionLogCollector
     private static readonly TimeSpan SnapshotInterval = TimeSpan.FromMinutes(5);
 
     private readonly object _writeGate = new();
+    private readonly object _snapshotGate = new();
     private readonly List<SnapshotSource> _logs;
     private readonly List<SnapshotSource> _configs;
     private readonly List<string> _bridgeDirectories;
     private readonly List<string> _optiScalerDirectories;
     private readonly List<string> _optiScalerDumpDirectories;
-    private readonly HashSet<string> _copiedOptiScalerDumps = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> _artifactDirectories;
 
     /// <summary>本局开始时刻，快照行里的相对秒数以它为原点。</summary>
     private readonly DateTimeOffset _startedAt = DateTimeOffset.Now;
@@ -93,11 +87,13 @@ internal sealed class GameSessionLogCollector
     private readonly string _exePath;
     private readonly string? _commandLine;
     private readonly string? _gameKey;
+    private readonly F6Launcher.Background.ProfileWriteback[] _profileWritebacks;
 
     private Process? _targetProcess;
     private Timer? _timer;
     private readonly bool _manual;
     private volatile bool _finished;
+    private volatile bool _transferred;
 
     private GameSessionLogCollector(
         GameId? gameId, int pid, string processName, string? exePath, string? commandLine, Process? process,
@@ -105,15 +101,28 @@ internal sealed class GameSessionLogCollector
     {
         _pid = pid;
         // Injection may finish after OptiScaler opens its log; use the process launch window.
-        if (!manual && process is not null)
+        if (process is not null || pid > 0)
         {
-            try { _startedAt = new DateTimeOffset(process.StartTime); }
+            try
+            {
+                if (process is not null) _startedAt = new DateTimeOffset(process.StartTime);
+                else
+                {
+                    using Process observed = Process.GetProcessById(pid);
+                    _startedAt = new DateTimeOffset(observed.StartTime);
+                }
+            }
             catch { /* Keep collector start when process metadata is unavailable. */ }
         }
         _manual = manual;
         _processName = string.IsNullOrWhiteSpace(processName) ? $"pid{pid}" : processName.Trim();
         _commandLine = commandLine;
         _gameKey = gameId?.GameBiz.Value;
+        string? selectedOptiDll = gameId is null ? null : AppConfig.GetSelectedOptiScalerDll(gameId);
+        _profileWritebacks = !string.IsNullOrWhiteSpace(_gameKey)
+            && !string.IsNullOrWhiteSpace(selectedOptiDll)
+            && Path.GetDirectoryName(selectedOptiDll) is { Length: > 0 } selectedBuild
+            ? [new(selectedBuild, _gameKey)] : [];
 
         // 进程真实路径优先（启动器里的 exe 名可能只是 "YuanShen"）；取不到再退回安装目录拼。
         string? resolvedExe = exePath;
@@ -166,6 +175,12 @@ internal sealed class GameSessionLogCollector
         Directory.CreateDirectory(SessionDirectory);
 
         (_logs, _configs, _bridgeDirectories, _optiScalerDirectories, _optiScalerDumpDirectories) = Discover(gameId, gameDirectory);
+        _artifactDirectories = _optiScalerDirectories.Concat(_bridgeDirectories)
+            .Concat(_logs.Where(s => s.OptiLog is not null).Select(s => Path.GetDirectoryName(s.OptiLog!.Path)!))
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        string optiRoot = AppConfig.OptiScalerRootPath;
+        if (!string.IsNullOrWhiteSpace(optiRoot) && !string.IsNullOrWhiteSpace(_gameKey) && Path.GetFileName(_gameKey) == _gameKey)
+            _artifactDirectories.Add(Path.Combine(optiRoot, "local", "F6-ASI", "logs", _gameKey));
 
         _manifest = new SessionLogManifest(SessionDirectory, ManifestName);
         _entries = BuildEntries();
@@ -190,6 +205,138 @@ internal sealed class GameSessionLogCollector
     /// <summary>所有会话快照的根目录。</summary>
     public static string SessionsRoot => Path.Combine(AppConfig.LogFolder, "sessions");
 
+    internal static string CliCaptureDirectory(int pid, long creationFileTime)
+    {
+        string stamp = DateTime.FromFileTimeUtc(creationFileTime).ToLocalTime().ToString("yyyyMMdd-HHmmss");
+        string session = Path.Combine(SessionsRoot, $"{stamp}_CLI-capture-{creationFileTime}_{pid}");
+        return Path.Combine(session, "diagnostics", "cli-captures");
+    }
+
+    private static readonly object LegacyMaintenanceGate = new();
+
+    internal static void PruneAtLauncherStartup() => PruneOldSessions(KeepSessions);
+
+    internal static (int Count, long Bytes, IReadOnlyList<string> Errors) PreviewLegacyArtifacts(DateTime cutoffUtc) =>
+        MaintainLegacyArtifacts(delete: true, preview: true, cutoffUtc: cutoffUtc);
+
+    internal static (int Count, long Bytes, IReadOnlyList<string> Errors) CleanLegacyArtifacts(DateTime cutoffUtc) =>
+        MaintainLegacyArtifacts(delete: true, cutoffUtc: cutoffUtc);
+
+    internal static (int Moved, IReadOnlyList<string> Errors) ArchiveLegacyArtifacts()
+    {
+        var result = MaintainLegacyArtifacts(delete: false);
+        return (result.Count, result.Errors);
+    }
+
+    private static (int Count, long Bytes, IReadOnlyList<string> Errors) MaintainLegacyArtifacts(bool delete,
+        bool preview = false, DateTime? cutoffUtc = null)
+    {
+        lock (LegacyMaintenanceGate) return MaintainLegacyArtifactsCore(delete, preview, cutoffUtc);
+    }
+
+    private static (int Count, long Bytes, IReadOnlyList<string> Errors) MaintainLegacyArtifactsCore(bool delete,
+        bool preview, DateTime? cutoffUtc)
+    {
+        if (!Active.IsEmpty || new[] { "YuanShen", "GenshinImpact", "StarRail", "ZenlessZoneZero", "BH3", "Client-Win64-Shipping" }
+                .Any(IsRunning))
+            return (0, 0, ["检测到正在运行的游戏，跳过旧诊断处理。"]);
+
+        static bool IsRunning(string name)
+        {
+            Process[] processes = Process.GetProcessesByName(name);
+            foreach (Process process in processes) process.Dispose();
+            return processes.Length != 0;
+        }
+
+        var errors = new List<string>();
+        var files = new List<(FileInfo File, string Relative)>();
+        var unique = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        DateTime cutoff = cutoffUtc ?? DateTime.UtcNow.AddMinutes(-10);
+
+        void Collect(string? root, string label, bool descend, bool cliCaptures = false)
+        {
+            if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root)) return;
+            try
+            {
+                for (DirectoryInfo? parent = new(root); parent is not null; parent = parent.Parent)
+                    if ((parent.Attributes & FileAttributes.ReparsePoint) != 0) return;
+                var pending = new Stack<string>();
+                pending.Push(root);
+                while (pending.TryPop(out string? directory))
+                {
+                    IEnumerable<string> artifacts = cliCaptures ? Directory.EnumerateFiles(directory, "*.png")
+                        : SessionArtifactFiles.FindRuntimeArtifacts(directory, null, allowUntagged: true);
+                    foreach (string path in artifacts)
+                    {
+                        var info = new FileInfo(path);
+                        if (info.Exists && (info.Attributes & FileAttributes.ReparsePoint) == 0
+                            && (delete || info.Length > 0) && info.LastWriteTimeUtc < cutoff && unique.Add(path))
+                            files.Add((info, Path.Combine(label, Path.GetRelativePath(root, path))));
+                    }
+                    if (!descend) continue;
+                    foreach (string child in Directory.EnumerateDirectories(directory))
+                    {
+                        string name = Path.GetFileName(child);
+                        // Catch diagnostics rooted in individual build/runtime/log directories. Do not descend into
+                        // payloads or diagnostics that have already been classified by FindRuntimeArtifacts.
+                        if ((File.GetAttributes(child) & FileAttributes.ReparsePoint) == 0
+                            && !name.StartsWith('.') && !name.StartsWith("backup", StringComparison.OrdinalIgnoreCase)
+                            && !new[] { "Mods", "MiCore", "HoYoShade", "profiles", "profile-recovery", "OptiScaler", "nvfp4",
+                                "diagnostics", "current-output-captures", "nr-scene-captures", "GenshinCapture", "taa-shaders" }
+                                .Contains(name, StringComparer.OrdinalIgnoreCase)) pending.Push(child);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { errors.Add(root + ": " + ex.Message); }
+        }
+
+        if (!string.IsNullOrWhiteSpace(AppConfig.CacheRoot)) Collect(Path.Combine(AppConfig.CacheRoot, "games"), "games", true);
+        // A manually selected HoYoShade installation can live outside the launcher data tree.
+        // Startup does not retire another installation's files.
+        if (!string.IsNullOrWhiteSpace(AppConfig.UserDataFolder))
+            Collect(Path.Combine(AppConfig.UserDataFolder, "OptiScaler"), "OptiScaler", true);
+        Collect(Path.Combine(AppConfig.LogFolder, "cli-captures"), "cli-captures", false, cliCaptures: true);
+        if (preview) return (files.Count, files.Sum(item => item.File.Length), errors);
+        if (files.Count == 0) return (0, 0, errors);
+
+        if (delete)
+        {
+            int deleted = 0;
+            long bytes = 0;
+            foreach (var item in files)
+            {
+                if (!Active.IsEmpty) { errors.Add("检测到游戏开始运行，已暂停清理。"); break; }
+                try
+                {
+                    long length = item.File.Length;
+                    if (SessionArtifactFiles.DeleteCompletedArtifact(item.File.FullName, cutoff)) { deleted++; bytes += length; }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { errors.Add(item.File.FullName + ": " + ex.Message); }
+            }
+            return (deleted, bytes, errors);
+        }
+
+        string stamp = files.Max(item => item.File.LastWriteTime).ToString("yyyyMMdd-HHmmss");
+        string session = Path.Combine(SessionsRoot, $"{stamp}_Legacy-diagnostics_0");
+        for (int index = 2; Directory.Exists(session); index++)
+            session = Path.Combine(SessionsRoot, $"{stamp}_Legacy-diagnostics_0-{index}");
+        int moved = 0;
+        foreach (var item in files)
+        {
+            try
+            {
+                string relative = item.Relative;
+                string extension = Path.GetExtension(relative);
+                bool dump = extension.Equals(".dmp", StringComparison.OrdinalIgnoreCase) || extension.Equals(".mdmp", StringComparison.OrdinalIgnoreCase);
+                SessionArtifactFiles.ArchiveCompletedArtifact(item.File.FullName,
+                    Path.Combine(session, dump ? "opti-dumps" : "diagnostics", relative), requiredBeforeUtc: cutoff);
+                moved++;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { errors.Add(item.File.FullName + ": " + ex.Message); }
+        }
+        return (moved, 0, errors);
+    }
+
     /// <summary>
     /// 开始给一个游戏进程做日志快照。同一个 pid 重复调用只会建一个会话（注入路径有多处入口）。
     /// 任何失败都只是记日志，不抛。
@@ -197,6 +344,7 @@ internal sealed class GameSessionLogCollector
     public static GameSessionLogCollector? Begin(
         GameId? gameId, int pid, string processName, string? exePath = null, string? commandLine = null, Process? process = null)
     {
+        using var backgroundWork = BackgroundModeCoordinator.BeginLaunchWork();
         GameUidReportServer.Begin(gameId, pid);
         if (pid <= 0)
         {
@@ -212,8 +360,14 @@ internal sealed class GameSessionLogCollector
                     return existing;
                 }
 
-                var session = new GameSessionLogCollector(gameId, pid, processName, exePath, commandLine, process);
+                GameSessionLogCollector session;
+                var inherited = BackgroundModeCoordinator.InheritedSession(pid);
+                using var identity = Process.GetProcessById(pid);
+                if (inherited?.SessionDirectory is not null && inherited.StartTicks == identity.StartTime.ToUniversalTime().Ticks)
+                    session = new GameSessionLogCollector(inherited) { _transferred = true };
+                else session = new GameSessionLogCollector(gameId, pid, processName, exePath, commandLine, process);
                 Active[pid] = session;
+                _ = BackgroundModeCoordinator.RegisterAsync(session.ExportBackgroundPlan());
                 return session;
             }
         }
@@ -245,10 +399,64 @@ internal sealed class GameSessionLogCollector
         }
     }
 
-    /// <summary>收尾：最后抄一次（进程退出那一刻的日志才算完整），停掉定时器并释放会话槽。</summary>
-    public void Finish(string reason, int? exitCode = null)
+    private F6Launcher.Background.GameWatch ExportBackgroundPlan()
     {
-        if (_finished)
+        long startTicks;
+        using (var process = Process.GetProcessById(_pid)) startTicks = process.StartTime.ToUniversalTime().Ticks;
+        return new(_pid, startTicks, _gameKey ?? string.Empty, SessionDirectory, _startedAt.UtcTicks,
+            _logs.Concat(_configs).Select(s => new F6Launcher.Background.SnapshotFile(s.Name,
+                s.OptiLog?.Path ?? s.Path, s.IsLog, s.OptiLog?.Multiple ?? false)).ToArray(),
+            _optiScalerDumpDirectories.ToArray(), _optiScalerDirectories.ToArray(),
+            HoYoShadeHub.Features.Database.DatabaseService.DatabasePath,
+            _profileWritebacks) { ArtifactDirectories = _artifactDirectories.ToArray() };
+    }
+
+    internal static async Task TransferToBackgroundAsync()
+    {
+        foreach (var session in Active.Values)
+        {
+            if (session._finished || session._transferred) continue;
+            var reply = await BackgroundModeCoordinator.SendAsync(new() { Command = "transfer", Game = session.ExportBackgroundPlan() });
+            if (!reply.Success) throw new IOException(reply.Error);
+            session._timer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            lock (session._snapshotGate) session._transferred = true;
+        }
+    }
+
+    // Reuse the existing freshness, dump, digest and profile rules when the native
+    // host returns control. This constructor resumes the same session directory.
+    private GameSessionLogCollector(F6Launcher.Background.GameWatch plan)
+    {
+        _pid = plan.Pid; _processName = "pid" + plan.Pid; _exePath = string.Empty;
+        _gameKey = plan.GameKey; _manual = true;
+        _profileWritebacks = plan.Profiles;
+        _startedAt = new DateTimeOffset(new DateTime(plan.StartedUtcTicks, DateTimeKind.Utc));
+        SessionDirectory = plan.SessionDirectory ?? throw new IOException("Missing background session directory");
+        _logs = plan.Files.Where(f => f.IsLog).Select(f => new SnapshotSource(f.Name, f.Path,
+            f.Multiple ? new OptiScalerSessionLogPath(f.Path, true) : null, true)).ToList();
+        _configs = plan.Files.Where(f => !f.IsLog).Select(f => new SnapshotSource(f.Name, f.Path, null, false)).ToList();
+        _bridgeDirectories = [];
+        _optiScalerDirectories = plan.OptiDirectories.ToList();
+        _optiScalerDumpDirectories = plan.DumpDirectories.ToList();
+        _artifactDirectories = plan.ArtifactDirectories?.ToList() ?? _optiScalerDirectories;
+        _manifest = new SessionLogManifest(SessionDirectory, ManifestName);
+        _entries = BuildEntries();
+    }
+
+    internal static void FinishBackgroundSession(F6Launcher.Background.GameWatch plan)
+    {
+        foreach (var profile in plan.Profiles)
+        {
+            if (OptiScalerProfiles.Store(profile.RuntimeDirectory, profile.GameKey))
+                HoYoShadeHub.Features.OptiScaler.OptiScalerPresets.Follow(profile.RuntimeDirectory, profile.GameKey);
+        }
+        new GameSessionLogCollector(plan).Finish("轻量后台检测到游戏退出", archiveArtifacts: true);
+    }
+
+    /// <summary>收尾：最后抄一次（进程退出那一刻的日志才算完整），停掉定时器并释放会话槽。</summary>
+    public void Finish(string reason, int? exitCode = null, bool archiveArtifacts = false)
+    {
+        if (_finished || _transferred)
         {
             return;
         }
@@ -267,7 +475,7 @@ internal sealed class GameSessionLogCollector
         try
         {
             string suffix = exitCode is null ? string.Empty : $"（退出码 {exitCode}）";
-            TakeSnapshot($"收尾：{reason}{suffix}", includeLogs: true);
+            TakeSnapshot($"收尾：{reason}{suffix}", includeLogs: true, archiveArtifacts);
             WriteDigest(exitCode);
             _logger.LogInformation("本局日志快照已完成：{Directory}（{Reason}）", SessionDirectory, reason);
         }
@@ -302,8 +510,9 @@ internal sealed class GameSessionLogCollector
             foreach (SnapshotSource source in _logs)
             {
                 string copied = Path.Combine(SessionDirectory, source.Name);
-                if (source.OptiLog is not null && !File.Exists(copied)) continue;
-                sources.Add(new LogDigest.Source(source.Name, File.Exists(copied) ? copied : source.Path));
+                // 未产生本局快照的日志不回退读原路径，否则旧 ReShade/FSR 日志会混入摘要。
+                if (!File.Exists(copied)) continue;
+                sources.Add(new LogDigest.Source(source.Name, copied));
             }
 
             var summary = new System.Text.StringBuilder(160);
@@ -370,7 +579,7 @@ internal sealed class GameSessionLogCollector
 
     private void OnTimerTick()
     {
-        if (_finished)
+        if (_finished || _transferred)
         {
             return;
         }
@@ -380,7 +589,7 @@ internal sealed class GameSessionLogCollector
             if (!DllInjector.IsProcessAlive(_pid))
             {
                 // Exited 事件偶尔收不到（句柄被提前释放 / 事件没挂上），这里兜住
-                Finish("定时快照发现进程已退出");
+            Finish("定时快照发现进程已退出", archiveArtifacts: true);
                 return;
             }
 
@@ -411,7 +620,7 @@ internal sealed class GameSessionLogCollector
                     // 进程对象已释放 / 拿不到退出码：不影响快照
                 }
 
-                _ = Task.Run(() => Finish("游戏进程退出", code));
+        _ = Task.Run(() => Finish("游戏进程退出", code, archiveArtifacts: true));
             };
         }
         catch (Exception ex)
@@ -422,7 +631,13 @@ internal sealed class GameSessionLogCollector
 
     // ==================== 快照本体 ====================
 
-    private void TakeSnapshot(string reason, bool includeLogs)
+    private void TakeSnapshot(string reason, bool includeLogs, bool archiveArtifacts = false)
+    {
+        // 定时快照和进程退出可能同时到达；日志提交与转储归档保持单一执行者。
+        lock (_snapshotGate) TakeSnapshotCore(reason, includeLogs, archiveArtifacts);
+    }
+
+    private void TakeSnapshotCore(string reason, bool includeLogs, bool archiveArtifacts)
     {
         try
         {
@@ -433,7 +648,7 @@ internal sealed class GameSessionLogCollector
                     TryCopyOne(source);
                 }
 
-                CopyRecentOptiScalerDumps();
+                if (archiveArtifacts) ArchiveSessionArtifacts();
             }
 
             foreach (SnapshotSource source in _configs)
@@ -447,11 +662,9 @@ internal sealed class GameSessionLogCollector
                 try
                 {
                     SnapshotSource? source = _logs.FirstOrDefault(s => s.Name == entry.Name);
-                    string? observedPath = source?.OptiLog is { } opti
-                        ? opti.FindCurrent(_startedAt.UtcDateTime, DateTime.UtcNow)
-                        : entry.SourcePath;
+                    string? observedPath = source is null ? entry.SourcePath : FindCurrentLog(source);
                     var info = new FileInfo(observedPath ?? entry.SourcePath);
-                    bool current = source?.OptiLog is null || observedPath is not null;
+                    bool current = source is null || observedPath is not null;
                     observations.Add(new SessionLogManifest.Observation(entry.Id, current && info.Exists, current && info.Exists ? info.Length : 0));
                 }
                 catch
@@ -476,9 +689,7 @@ internal sealed class GameSessionLogCollector
     {
         try
         {
-            string? path = source.OptiLog is { } opti
-                ? opti.FindCurrent(_startedAt.UtcDateTime, DateTime.UtcNow)
-                : source.Path;
+            string? path = source.IsLog ? FindCurrentLog(source) : source.Path;
             if (path is null) return;
             var info = new FileInfo(path);
             if (!info.Exists)
@@ -487,7 +698,8 @@ internal sealed class GameSessionLogCollector
                 return;
             }
 
-            CopyWithRetry(info, Path.Combine(SessionDirectory, source.Name));
+            CopyWithRetry(info, Path.Combine(SessionDirectory, source.Name),
+                requiredAfterUtc: source.IsLog ? _startedAt.UtcDateTime : null);
             if (source.OptiLog is not null)
             {
                 lock (_writeGate)
@@ -500,27 +712,19 @@ internal sealed class GameSessionLogCollector
         }
     }
 
-    private static (long Written, bool Tail) CopyWithRetry(FileInfo source, string target, bool allowTail = true)
+    private string? FindCurrentLog(SnapshotSource source) => source.OptiLog is { } opti
+        ? opti.FindCurrent(_startedAt.UtcDateTime, DateTime.UtcNow)
+        : SessionArtifactFiles.IsCurrent(source.Path, _startedAt.UtcDateTime, DateTime.UtcNow) ? source.Path : null;
+
+    private static (long Written, bool Tail) CopyWithRetry(FileInfo source, string target,
+        DateTime? requiredAfterUtc = null)
     {
         Exception? last = null;
         for (int attempt = 0; attempt < 3; attempt++)
         {
             try
             {
-                using var input = new FileStream(
-                    source.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-
-                long length = input.Length;
-                bool tail = allowTail && length > MaxCopyBytes;
-                if (tail)
-                {
-                    input.Seek(-MaxCopyBytes, SeekOrigin.End);
-                    SkipPartialLine(input);
-                }
-
-                using var output = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.Read);
-                input.CopyTo(output, 1 << 17);
-                return (tail ? MaxCopyBytes : length, tail);
+                return SessionArtifactFiles.CopySnapshot(source.FullName, target, MaxCopyBytes, requiredAfterUtc);
             }
             catch (Exception ex)
             {
@@ -533,108 +737,75 @@ internal sealed class GameSessionLogCollector
         throw last!;
     }
 
-    private static void SkipPartialLine(FileStream stream)
+    /// <summary>游戏退出后移动本局的完整转储和诊断，不复制到运行缓存，也不认领旧局文件。</summary>
+    private void ArchiveSessionArtifacts()
     {
-        int b;
-        while ((b = stream.ReadByte()) >= 0 && b != '\n')
-        {
-            // 丢掉被切断的半行，让快照从整行开始
-        }
-    }
+        DateTime startedUtc = _startedAt.UtcDateTime;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>
-    /// 保留本局由 OptiScaler/Streamline 产生的 minidump。Streamline 把 dump
-    /// 写到 ProgramData，而不是 OptiScaler 日志目录；只接收本局时间窗内、
-    /// 非空的最新少量文件，避免异常循环产生数百份大型 dump。
-    /// </summary>
-    private void CopyRecentOptiScalerDumps()
-    {
-        if (_optiScalerDumpDirectories.Count == 0 || _copiedOptiScalerDumps.Count >= MaxOptiScalerDumpsPerSession)
+        void Archive(string path, string target)
         {
-            return;
-        }
-
-        try
-        {
-            DateTime startedUtc = _startedAt.UtcDateTime.AddSeconds(-2);
-            DateTime nowUtc = DateTime.UtcNow.AddSeconds(2);
-            var candidates = new List<FileInfo>();
-
-            foreach (string root in _optiScalerDumpDirectories)
+            if (!seen.Add(path)) return;
+            try
             {
-                if (!Directory.Exists(root))
+                var source = new FileInfo(path);
+                if ((source.Attributes & FileAttributes.ReparsePoint) != 0 || !source.Exists
+                    || source.Length == 0 || source.LastWriteTimeUtc <= startedUtc || source.LastWriteTimeUtc > DateTime.UtcNow)
+                    return;
+                long length = source.Length;
+                DateTime modified = source.LastWriteTimeUtc;
+                string stem = Path.Combine(Path.GetDirectoryName(target)!, Path.GetFileNameWithoutExtension(target));
+                string extension = Path.GetExtension(target);
+                for (int index = 2; File.Exists(target); index++) target = $"{stem}-{index}{extension}";
+                for (int attempt = 0; ; attempt++)
                 {
-                    continue;
+                    try { SessionArtifactFiles.ArchiveCompletedArtifact(path, target, startedUtc); break; }
+                    catch (IOException) when (attempt < 2) { Thread.Sleep(200); }
                 }
+                lock (_writeGate)
+                    _manifest.AppendSection("游戏诊断产物",
+                        $"file={Path.GetRelativePath(SessionDirectory, target)} source={path} lastWriteUtc={modified:O} bytes={length}");
+            }
+            catch (Exception ex) { _logger.LogDebug(ex, "会话诊断文件归档失败，保留源文件：{Path}", path); }
+        }
 
+        foreach (string root in _artifactDirectories.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            try
+            {
+                bool scopedGame = !string.IsNullOrWhiteSpace(_gameKey) && Path.GetFileName(_gameKey) == _gameKey;
+                bool gameRuntime = scopedGame
+                    && string.Equals(Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(root)),
+                        Path.Combine(AppConfig.CacheRoot, "games", _gameKey, "OptiRuntime"), StringComparison.OrdinalIgnoreCase);
+                bool gameLog = scopedGame && string.Equals(Path.TrimEndingDirectorySeparator(root),
+                    Path.Combine(AppConfig.OptiScalerRootPath, "local", "F6-ASI", "logs", _gameKey),
+                    StringComparison.OrdinalIgnoreCase);
+                foreach (string path in SessionArtifactFiles.FindRuntimeArtifacts(root, _pid, gameRuntime || gameLog))
+                {
+                    bool dump = Path.GetExtension(path).Equals(".dmp", StringComparison.OrdinalIgnoreCase)
+                        || Path.GetExtension(path).Equals(".mdmp", StringComparison.OrdinalIgnoreCase);
+                    Archive(path, Path.Combine(SessionDirectory, dump ? "opti-dumps" : "diagnostics",
+                        FolderTag(root), Path.GetRelativePath(root, path)));
+                }
+            }
+            catch (Exception ex) { _logger.LogDebug(ex, "会话诊断目录暂不可读：{Path}", root); }
+        }
+
+        foreach (string root in _optiScalerDumpDirectories)
+        {
+            try
+            {
+                if (!Directory.Exists(root) || (File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0) continue;
                 foreach (string eventDirectory in Directory.EnumerateDirectories(root))
                 {
-                    foreach (string path in Directory.EnumerateFiles(eventDirectory, "*.dmp", SearchOption.TopDirectoryOnly))
-                    {
-                        try
-                        {
-                            var info = new FileInfo(path);
-                            if (info.Length > 0 && info.LastWriteTimeUtc >= startedUtc && info.LastWriteTimeUtc <= nowUtc)
-                            {
-                                candidates.Add(info);
-                            }
-                        }
-                        catch
-                        {
-                            // A dump may still be finalizing; the next snapshot can retry it.
-                        }
-                    }
+                    if ((File.GetAttributes(eventDirectory) & FileAttributes.ReparsePoint) != 0) continue;
+                    foreach (string path in Directory.EnumerateFiles(eventDirectory, "*.dmp"))
+                        Archive(path, Path.Combine(SessionDirectory, "opti-dumps", "streamline",
+                            Path.GetFileName(eventDirectory), Path.GetFileName(path)));
                 }
             }
-
-            foreach (FileInfo source in candidates
-                         .OrderByDescending(f => f.LastWriteTimeUtc)
-                         .ThenByDescending(f => f.FullName, StringComparer.OrdinalIgnoreCase)
-                         .Take(MaxOptiScalerDumpsPerSession))
-            {
-                if (_copiedOptiScalerDumps.Contains(source.FullName))
-                {
-                    continue;
-                }
-
-                string eventTag = Sanitize(source.Directory?.Name ?? "streamline");
-                string targetDirectory = Path.Combine(SessionDirectory, "opti-dumps");
-                Directory.CreateDirectory(targetDirectory);
-                string target = Path.Combine(targetDirectory, UniqueDumpName(targetDirectory, eventTag, source.Name));
-                // A minidump must remain a complete file; never apply the log tail limit.
-                CopyWithRetry(source, target, allowTail: false);
-                _copiedOptiScalerDumps.Add(source.FullName);
-
-                lock (_writeGate)
-                {
-                    _manifest.AppendSection(
-                        "OptiScaler minidump",
-                        $"file={Path.Combine("opti-dumps", Path.GetFileName(target))} source={source.FullName} lastWriteUtc={source.LastWriteTimeUtc:O} bytes={source.Length}");
-                }
-
-                if (_copiedOptiScalerDumps.Count >= MaxOptiScalerDumpsPerSession)
-                {
-                    break;
-                }
-            }
+            catch (Exception ex) { _logger.LogDebug(ex, "Streamline 转储目录暂不可读：{Path}", root); }
         }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "复制 OptiScaler minidump 失败：{Directory}", string.Join(";", _optiScalerDumpDirectories));
-        }
-    }
-
-    private static string UniqueDumpName(string directory, string eventTag, string fileName)
-    {
-        string stem = $"opti-{eventTag}-{Path.GetFileNameWithoutExtension(fileName)}";
-        string extension = Path.GetExtension(fileName);
-        string candidate = stem + extension;
-        for (int index = 2; File.Exists(Path.Combine(directory, candidate)); index++)
-        {
-            candidate = $"{stem}-{index}{extension}";
-        }
-
-        return candidate;
     }
 
     /// <summary>文件目录：id 一旦定下就不变，后面的快照只按 id 写变化。</summary>
@@ -748,7 +919,7 @@ internal sealed class GameSessionLogCollector
                 return;
             }
 
-            target.Add(new SnapshotSource(UniqueName(target, name), full));
+            target.Add(new SnapshotSource(UniqueName(target, name), full, IsLog: ReferenceEquals(target, logs)));
         }
 
         void AddDirectory(List<string> target, string? directory)
@@ -1033,7 +1204,7 @@ internal sealed class GameSessionLogCollector
     }
 
     /// <summary>
-    /// 只保留最近 <paramref name="keepExisting"/> 个已有会话（总量不超过 <see cref="MaxTotalBytes"/>）。
+    /// 按会话数量清理，最近 <paramref name="keepExisting"/> 个会话的归档内容不受容量限制。
     /// 删除前逐项校验：必须在会话根目录下、且目录名符合本类自己生成的那套形状
     /// —— 绝不对算出来的路径乱删。
     /// </summary>
@@ -1042,26 +1213,44 @@ internal sealed class GameSessionLogCollector
         try
         {
             string root = Path.GetFullPath(SessionsRoot);
-            if (!Directory.Exists(root))
+            if (!Directory.Exists(root) || (File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
             {
                 return;
             }
 
             string prefix = root + Path.DirectorySeparatorChar;
             List<DirectoryInfo> sessions = new DirectoryInfo(root).GetDirectories()
-                .Where(d => SessionFolderPattern.IsMatch(d.Name))
+                .Where(d => (d.Attributes & FileAttributes.ReparsePoint) == 0 && SessionFolderPattern.IsMatch(d.Name))
                 .OrderByDescending(d => d.Name, StringComparer.Ordinal)
                 .ToList();
+
+            static bool IsInUse(DirectoryInfo directory)
+            {
+                Match match = SessionFolderPattern.Match(directory.Name);
+                if (!int.TryParse(match.Groups["pid"].Value, out int pid) || pid <= 0) return false;
+                if (Active.TryGetValue(pid, out var owner) && owner.SessionDirectory.Equals(directory.FullName, StringComparison.OrdinalIgnoreCase))
+                    return true; // 包括退出后仍在移动转储的会话。
+                try
+                {
+                    using var process = Process.GetProcessById(pid);
+                    return !process.HasExited && process.StartTime.ToUniversalTime() <= directory.CreationTimeUtc;
+                }
+                catch (ArgumentException) { return false; } // PID 已经退出。
+                catch (InvalidOperationException) { return false; }
+                catch (System.ComponentModel.Win32Exception) { return true; }
+            }
 
             void TryDelete(DirectoryInfo directory)
             {
                 string full = Path.GetFullPath(directory.FullName);
                 if (!full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
-                    || !SessionFolderPattern.IsMatch(Path.GetFileName(full)))
+                    || !SessionFolderPattern.IsMatch(Path.GetFileName(full))
+                    || (directory.Attributes & FileAttributes.ReparsePoint) != 0)
                 {
                     _logger.LogWarning("会话日志清理：跳过可疑路径 {Path}", full);
                     return;
                 }
+                if (IsInUse(directory)) return;
 
                 try
                 {
@@ -1074,30 +1263,9 @@ internal sealed class GameSessionLogCollector
                 }
             }
 
-            static long SizeOf(DirectoryInfo directory)
-            {
-                try
-                {
-                    return directory.EnumerateFiles("*", SearchOption.AllDirectories).Sum(f => f.Length);
-                }
-                catch
-                {
-                    return 0;
-                }
-            }
-
             foreach (DirectoryInfo stale in sessions.Skip(keepExisting))
             {
                 TryDelete(stale);
-            }
-
-            // 数量没超但太占地方（OptiScaler 开 trace 时一局能到几十 MB）：继续从最旧的删
-            List<DirectoryInfo> kept = sessions.Take(keepExisting).ToList();
-            long total = kept.Sum(SizeOf);
-            for (int index = kept.Count - 1; index >= 0 && total > MaxTotalBytes; index--)
-            {
-                total -= SizeOf(kept[index]);
-                TryDelete(kept[index]);
             }
         }
         catch (Exception ex)
@@ -1106,7 +1274,7 @@ internal sealed class GameSessionLogCollector
         }
     }
 
-    private sealed record SnapshotSource(string Name, string Path, OptiScalerSessionLogPath? OptiLog = null);
+    private sealed record SnapshotSource(string Name, string Path, OptiScalerSessionLogPath? OptiLog = null, bool IsLog = true);
 }
 
 // Pure path policy kept with the collector so the console regression can compile it without App/UI.
@@ -1155,8 +1323,7 @@ internal sealed record OptiScalerSessionLogPath(string Path, bool Multiple)
     {
         bool Current(string path)
         {
-            var info = new FileInfo(path);
-            return info.Exists && info.LastWriteTimeUtc >= startedUtc && info.LastWriteTimeUtc <= nowUtc;
+            return SessionArtifactFiles.IsCurrent(path, startedUtc, nowUtc);
         }
         if (!Multiple) return Current(Path) ? Path : null;
         string directory = System.IO.Path.GetDirectoryName(Path)!;

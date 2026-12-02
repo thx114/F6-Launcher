@@ -1,0 +1,20 @@
+PASS timeout/WAIT_FAILED/thread signal retain payload; no PID stop write
+PASS partial/failed write, flush/start/open/alloc failures and free retry
+PASS attach and local loop pending even after process exit
+PASS fault after thread creation retains real owner
+PASS close failure retries without double free
+PASS native wait exception retains owner and background retry
+PASS background owner rooted; drain blocks until process exits
+PASS concurrent SetTarget/repeated Dispose; single-use Attach
+PASS Dispose during Attach leaves pending native reader intact
+PASS Dispose during blocked local loop cannot release its resources
+PASS maintenance short write transfers owner
+PASS Attach failure cleans partial initialization without caller Dispose
+PASS failed free followed by process exit needs no second remote free
+PASS payload validation rejects before local/remote allocation
+PASS constructor slot initialization failure retires allocated slot
+PASS Attach initial slot write failure permits Dispose retirement
+PASS same PID/different process identity rejected before all remote operations
+PASS Windows helper: real thread timeout/signal; exact process lifetime
+PASS Windows helper: process exit with running remote thread
+PASS 19/19; Windows=True, arch=X64

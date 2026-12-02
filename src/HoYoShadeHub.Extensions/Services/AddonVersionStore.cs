@@ -264,7 +264,9 @@ public sealed class AddonVersionStore
             // Addon binaries/configs can be replaced in-place with identical length.
             // Size-only reuse can preserve an older same-size plugin indefinitely; use
             // content identity for the archive path as well as the live sync path.
-            if (HysxFileLink.IsUpToDate(source, target))
+            bool binary = HysxFileLink.IsRuntimeBinary(source);
+            if (binary && HysxFileLink.SameVolume(source, target)
+                    ? HysxFileLink.AreHardLinked(source, target) : HysxFileLink.IsUpToDate(source, target))
             {
                 skipped++;
                 continue;
@@ -272,7 +274,7 @@ public sealed class AddonVersionStore
 
             try
             {
-                bool hard = HysxFileLink.LinkOrCopy(source, target);
+                bool hard = binary ? HysxFileLink.DeployRuntimeBinary(source, target) : HysxFileLink.LinkOrCopy(source, target);
                 archived++;
                 if (hard)
                 {

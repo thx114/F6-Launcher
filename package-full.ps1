@@ -7,7 +7,7 @@
   布局：
 
       version.ini
-      HoYoShadeHub.exe
+      F6Launcher.exe
       app-<版本>\
       HoYoShade\
           ReShade64.dll  inject.exe  ReShade.ini  *.bat  LICENSE  ReShade_LICENSE
@@ -56,7 +56,7 @@ param(
     # Full ZIP 输出目录（默认 build/release；可指定其他磁盘以避开工作区空间不足）
     [string] $ReleaseDirectory = "",
 
-    # HoYoShade 框架来源目录（里面有 ReShade64.dll）。默认按顺序找：参数 → HYSHADE_SHADE_SOURCE → 仓库下 HoYoShade → D:\APPS\HoYoShadeHub\HoYoShade
+    # HoYoShade 框架来源目录（里面有 ReShade64.dll）。默认按顺序找：参数 → HYSHADE_SHADE_SOURCE → 仓库下 HoYoShade → lib\assets\HoYoShade → D:\APPS\HoYoShadeHub\HoYoShade
     [string] $ShadeSource = "",
 
     # 只保留匹配这些清单的滤镜 / 材质（一行一个，可写文件名或相对路径，支持 # 注释）；不传 = 整目录照搬
@@ -89,12 +89,16 @@ param(
     [switch] $SkipBaseBuild,
 
     # 跳过 zip 结构与大小校验
-    [switch] $SkipVerify
+    [switch] $SkipVerify,
+
+    # 构建时保护正在使用的 Full 目录；它可能包含用户配置、缓存、数据库和日志。
+    [string[]] $ProtectedPackagePath = @()
 )
 
 $ErrorActionPreference = "Stop"
 $repoRoot = $PSScriptRoot
-. (Join-Path $repoRoot 'tools\package-storage.ps1')
+. (Join-Path $repoRoot 'lib\build\package-storage.ps1')
+. (Join-Path $repoRoot 'lib\build\package-licenses.ps1')
 $cleanupRecords = [System.Collections.Generic.List[object]]::new()
 $packageSucceeded = $false
 $stagingOwned = $false
@@ -110,6 +114,7 @@ function Resolve-ShadeSource {
     if ($Explicit) { $candidates += $Explicit }
     if ($env:HYSHADE_SHADE_SOURCE) { $candidates += $env:HYSHADE_SHADE_SOURCE }
     $candidates += (Join-Path $repoRoot "HoYoShade")
+    $candidates += (Join-Path $repoRoot "lib\assets\HoYoShade")
     $candidates += "D:\APPS\HoYoShadeHub\HoYoShade"
 
     foreach ($candidate in $candidates) {
@@ -291,7 +296,8 @@ try {
     # 每次只保留本次 Full 成品；先清前次暂存目录、普通包和 Full ZIP。
     # SDK、_research、测试安装与源码构建缓存不属于打包暂存，不能混删。
     $preserve = if ($SkipBaseBuild) { $outDir } else { '' }
-    Clear-PreviousPackages -RepoRoot $repoRoot -ReleaseDirectory $zipDir -PreserveOutput $preserve -ProtectedPaths @($shadeRoot) -Records $cleanupRecords
+    $protectedPaths = @($shadeRoot) + @($ProtectedPackagePath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    Clear-PreviousPackages -RepoRoot $repoRoot -ReleaseDirectory $zipDir -PreserveOutput $preserve -ProtectedPaths $protectedPaths -Records $cleanupRecords
     $stagingOwned = $true
 
     # 复用输出目录时，先清掉上一步完整包添加的 HoYoShade 框架：内层 package.ps1 会把
@@ -299,7 +305,7 @@ try {
     $staleShade = Join-Path $outDir "HoYoShade"
     Remove-PackageArtifact -LiteralPath $staleShade -AllowedRoot $outDir -Records $cleanupRecords
 
-    # 1) 基础便携包（app-<版本> + version.ini + HoYoShadeHub.exe）
+    # 1) 基础便携包（app-<版本> + version.ini + F6Launcher.exe）
     if (-not $SkipBaseBuild) {
         Write-Host "==> 先构建基础便携包" -ForegroundColor Cyan
         & (Join-Path $repoRoot "package.ps1") -Version $Version -Architecture $Architecture -Configuration $Configuration -Output $Output -SkipVerify -SkipZip
@@ -416,9 +422,11 @@ try {
 
     # 7) 打 zip
     New-Item -ItemType Directory -Force -Path $zipDir | Out-Null
-    $zip = Join-Path $zipDir ("HoYoShadeHub_Portable_" + $Version + "_" + $Architecture + "_Full.zip")
+    $zip = Join-Path $zipDir ("F6Launcher_Portable_" + $Version + "_" + $Architecture + "_Full.zip")
     if (Test-Path $zip) { Remove-Item $zip -Force }
 
+    Copy-DistributionLicenses -RepoRoot $repoRoot -Destinations @($outDir, (Join-Path $outDir "app-$Version"))
+    Assert-ForkDistribution -RepoRoot $repoRoot -Output $outDir -Version $Version
     Write-Host "==> 打包 zip => $zip" -ForegroundColor Cyan
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -427,7 +435,7 @@ try {
     $zipFs = [System.IO.File]::Open($zipFull, [System.IO.FileMode]::Create)
     $zipArchive = New-Object System.IO.Compression.ZipArchive -ArgumentList @($zipFs, [System.IO.Compression.ZipArchiveMode]::Create)
 
-    # 条目名相对输出目录（zip 根上就是 version.ini / HoYoShadeHub.exe / app-<版本>/ / HoYoShade/）
+    # 条目名相对输出目录（zip 根上就是 version.ini / F6Launcher.exe / app-<版本>/ / HoYoShade/）
     $prefixLen = $outDir.TrimEnd("\").Length + 1
     Get-ChildItem -LiteralPath $outDir -Recurse -File -Force | ForEach-Object {
         $entryName = $_.FullName.Substring($prefixLen).Replace("\", "/")
@@ -462,7 +470,8 @@ try {
                 ".portable",
                 "version.ini",
                 "portable-layout.json",
-                "HoYoShadeHub.exe",
+                "F6Launcher.exe",
+                "app-$Version/F6Launcher.exe",
                 "app-$Version/HoYoShadeHub.exe",
                 "HoYoShade/ReShade64.dll",
                 "HoYoShade/inject.exe",
