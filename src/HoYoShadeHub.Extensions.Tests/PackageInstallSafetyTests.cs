@@ -212,7 +212,7 @@ internal static class PackageInstallSafetyTests
                     await overlayInstaller.InstallAsync(goodOverlay, LocalPackageKind.Overlay).WaitAsync(TimeSpan.FromSeconds(20));
                     throw new InvalidOperationException("Locked overlay completed without reporting the blocked file");
                 }
-                catch (IOException ex) when (ex.Message.Contains("占用") && ex.Message.Contains("payload.dll")) { }
+                catch (IOException ex) when (ex.Message.Contains("占用") && ex.Message.Contains("payload.dll")) { rejected = true; }
             }
             Check(rejected, "Locked file did not stop the overlay import");
             Check(File.ReadAllBytes(lockedFile).SequenceEqual(before), "Rejected overlay changed the locked payload");
