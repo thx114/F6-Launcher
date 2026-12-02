@@ -350,7 +350,8 @@ public sealed class LocalPackageInstaller
                 + "把它解压覆盖到启动器目录，或者用「检查更新」。"),
             _ => throw new NotSupportedException("标准 hysx 扩展包请走扩展安装器。"),
         };
-        if (!string.IsNullOrWhiteSpace(_cacheRoot))
+        // Addon imports cannot change NR: do not rehash every managed NR library.
+        if (kind != LocalPackageKind.Addon && !string.IsNullOrWhiteSpace(_cacheRoot))
         {
             // A standalone build/module cannot change other installed builds or per-game runtimes.
             string?[] roots = kind switch

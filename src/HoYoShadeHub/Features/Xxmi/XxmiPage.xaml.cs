@@ -957,7 +957,7 @@ public sealed partial class XxmiPage : PageBase, IShellFileDropTarget
         }
 
         string path = item.Path;
-        string? local = await Task.Run(() => XxmiModManager.LocalPreview(path));
+        string? local = await Task.Run(() => XxmiModManager.LocalPreview(item.Lease.Context, path, item.Category));
         if (local is not null && _modSession.IsCurrent(item.Lease) && _mods.Contains(item)
             && string.Equals(path, item.Path, StringComparison.OrdinalIgnoreCase))
         {
