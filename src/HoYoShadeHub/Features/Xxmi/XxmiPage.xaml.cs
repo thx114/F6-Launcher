@@ -1,6 +1,7 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using HoYoShadeHub.Core.HoYoPlay;
 using HoYoShadeHub.Extensions.Games;
+using HoYoShadeHub.Features.GameLauncher;
 using HoYoShadeHub.Features.Plugins;
 using HoYoShadeHub.Frameworks;
 using HoYoShadeHub.Helpers;
@@ -531,17 +532,22 @@ public sealed partial class XxmiPage : PageBase, IShellFileDropTarget
 
     private async Task LoadInstanceCore(long revision, GameId game, string? gameName, string owner, bool rocket, bool fullSearch)
     {
-        if (HoYoShadeHub.Features.GameLauncher.F6ModSource.IsActive(game))
+        if (await Task.Run(() => F6ModSource.UsesF6Scan(game)))
         {
-            var route = await Task.Run(() => HoYoShadeHub.Features.GameLauncher.F6ModSource.Resolve(game, rocket));
+            if (!_modSession.IsCurrent(revision)) return;
+            Button_Browse.IsEnabled = false;
+            ComboBox_Importer.Visibility = Visibility.Collapsed;
+            Button_AutoFind.Content = "读取 F6 配置";
+            var route = await Task.Run(() => F6ModSource.Resolve(game, rocket));
             if (!_modSession.IsCurrent(revision)) return;
             _modDirectory = route is null ? null : _modSession.Bind(revision, route);
             _instance = route?.ModsDirectory;
             TextBox_Instance.Text = _instance ?? string.Empty;
-            _instanceStatusText = _instance is null ? "请选择扫描文件夹。" : $"扫描目录：{_instance}";
+            _instanceStatusText = _instance is null ? "当前游戏的 F6 配置没有扫描目录，请手动选择。" : $"F6 扫描目录：{_instance}";
             if (_modDirectory is not null) await LoadMods(); else UpdateStatusBar();
             return;
         }
+        if (!_modSession.IsCurrent(revision)) return;
         if (AppConfig.GetModBrowserScanFolder(game, rocket) is { Length: > 0 } folder)
         {
             var route = await Task.Run(() => ModDirectoryPolicy.ResolveScanFolder(owner,
@@ -1108,8 +1114,9 @@ public sealed partial class XxmiPage : PageBase, IShellFileDropTarget
             string? folder = await FileDialogHelper.PickFolderAsync(XamlRoot);
             if (string.IsNullOrWhiteSpace(folder) || !_modSession.IsCurrent(revision)) return;
             var route = await Task.Run(() => ModDirectoryPolicy.ResolveScanFolder(owner,
-                rocket ? ModBackend.Rocket : ModBackend.Xxmi, folder));
+                rocket ? ModBackend.Rocket : ModBackend.Xxmi, folder, bundledMi: F6ModSource.UsesF6Scan(game)));
             if (!_modSession.IsCurrent(revision)) return;
+            if (F6ModSource.UsesF6Scan(game)) F6ModSource.SetScanFolder(game, rocket, route.ModsDirectory);
             AppConfig.SetModBrowserScanFolder(game, rocket, route.ModsDirectory);
             LoadInstance();
         }
@@ -1123,8 +1130,13 @@ public sealed partial class XxmiPage : PageBase, IShellFileDropTarget
     private void Button_ResetScanFolder_Click(object sender, RoutedEventArgs e)
     {
         if (_gameId is not { } game) return;
-        AppConfig.SetModBrowserScanFolder(game, UseRocketMods, null);
-        LoadInstance();
+        try
+        {
+            if (F6ModSource.UsesF6Scan(game)) F6ModSource.SetScanFolder(game, UseRocketMods, null);
+            AppConfig.SetModBrowserScanFolder(game, UseRocketMods, null);
+            LoadInstance();
+        }
+        catch (Exception ex) { TextBlock_Status.Text = "重置扫描目录失败：" + ex.Message; }
     }
 
     private void Button_Refresh_Click(object sender, RoutedEventArgs e) => LoadInstance();
